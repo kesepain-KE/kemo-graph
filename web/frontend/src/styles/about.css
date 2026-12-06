@@ -1,0 +1,55 @@
+.about-page .status-content { padding: 0 4px 4px 0; }
+.about-card > h3 { margin: 0; padding: 17px 22px; border-bottom: 1px solid var(--line); font-size: 14px; font-weight: 600; }
+.about-card__body { display: grid; gap: 16px; padding: 22px; min-width: 0; }
+.about-card__body p { margin: 0; line-height: 1.8; color: var(--text-soft); }
+.about-portrait { display: block; justify-self: center; width: 126px; height: 126px; object-fit: contain; margin: 6px 0; animation: about-float 6s ease-in-out infinite; }
+.about-portrait--avatar { border-radius: 50%; object-fit: cover; }
+.about-identity { text-align: center; display: grid; gap: 8px; margin-bottom: 8px; }
+.about-identity h2 { margin: 0; font-size: 23px; letter-spacing: -.025em; }
+.about-identity p { font-size: 13px; }
+.about-version { display: inline-flex; justify-content: center; gap: 12px; color: var(--muted-strong); font-size: 12px; }
+.about-capabilities { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 22px; }
+.about-capabilities > div { display: grid; align-content: start; gap: 10px; }
+.about-capabilities svg { color: var(--blue); }
+.about-capabilities p { font-size: 12px; }
+.about-links { margin: 0; display: grid; gap: 18px; font-size: 13px; }
+.about-links > div { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 12px; }
+.about-links dt { color: var(--muted-strong); }
+.about-links dd { margin: 0; display: flex; flex-wrap: wrap; gap: 12px 20px; min-width: 0; }
+.about-link { display: inline-flex; align-items: center; gap: 6px; color: var(--blue); overflow-wrap: anywhere; }
+.about-link svg { flex-shrink: 0; }
+.about-link:hover { text-decoration: underline; }
+.about-actions { display: flex; flex-wrap: wrap; gap: 20px; }
+.about-filter { display: flex; align-items: center; gap: 10px; padding: 0 12px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); max-width: 440px; color: var(--muted); }
+.about-filter input { border: 0; background: transparent; min-width: 0; width: 100%; height: 38px; outline: none; }
+.about-filter:focus-within { outline: 2px solid var(--blue); outline-offset: 2px; }
+.about-card__body .about-license-counts { font-size: 12px; color: var(--muted-strong); }
+.about-license-group { display: grid; gap: 8px; min-width: 0; }
+.about-license-group h4 { margin: 10px 0 4px; font-size: 13px; }
+.about-license-group h4 span { margin-left: 7px; color: var(--muted); font-weight: 400; }
+.about-license { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.about-license summary { padding: 13px 15px; cursor: pointer; display: flex; gap: 16px; align-items: center; justify-content: space-between; }
+.about-license summary::before { content: "›"; color: var(--muted); }
+.about-license[open] > summary::before { transform: rotate(90deg); }
+.about-license summary > span:first-of-type { flex: 1; min-width: 0; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.about-license summary strong { font-size: 12px; font-weight: 550; }
+.about-license summary small, .about-license__type { font-size: 11px; color: var(--muted-strong); }
+.about-license__type { text-align: right; overflow-wrap: anywhere; max-width: 40%; }
+.about-license__body { padding: 16px; border-top: 1px solid var(--line); display: grid; gap: 16px; }
+.about-card__body .about-source { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; }
+.about-card__body .about-review { color: var(--amber); font-size: 12px; }
+.about-license-text { min-width: 0; display: grid; gap: 10px; }
+.about-license-text pre { margin: 0; background: var(--surface-soft); padding: 16px; border-radius: var(--radius-xs); font: 12px/1.7 "Cascadia Code", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 340px; overflow: auto; }
+@keyframes about-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-4px); } }
+@media (max-width: 960px) { .about-capabilities { grid-template-columns: minmax(0, 1fr); gap: 18px; } }
+@media (max-width: 560px) {
+  .about-page .status-nav__list { grid-template-columns: repeat(3, minmax(0, 1fr)); padding: 6px; gap: 3px; }
+  .about-page .status-nav__item { padding: 8px 5px; gap: 5px; }
+  .about-page .status-nav__item strong { font-size: 12px; }
+  .about-page .status-nav__item svg { width: 15px; }
+  .about-card > h3 { padding: 15px 16px; }
+  .about-card__body { padding: 18px 16px; }
+  .about-links > div { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  .about-license summary { padding: 12px; gap: 8px; }
+}
+@media (prefers-reduced-motion: reduce) { .about-portrait { animation: none; } }
