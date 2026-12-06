@@ -9,6 +9,7 @@ import "./styles/global.css";
 import "./styles/pages.css";
 import "./styles/graph.css";
 import "./styles/graph-studio.css";
+import "./styles/about.css";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

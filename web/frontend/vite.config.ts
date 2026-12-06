@@ -1,10 +1,12 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import { fileViewerRenderers } from "@file-viewer/vite-plugin";
+import { licenseNotices } from "./licenses";
 
 export default defineConfig({
   plugins: [
     react(),
+    licenseNotices(),
     fileViewerRenderers({
       formats: ["pdf", "doc", "docx", "docm", "ppt", "pptx", "pptm"],
       inject: false,

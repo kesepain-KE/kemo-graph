@@ -5,6 +5,7 @@ import {
   CircleAlert,
   FileText,
   History,
+  Info,
   LoaderCircle,
   Network,
   PanelLeftClose,
@@ -27,6 +28,7 @@ const navItems = [
   { to: "/search", label: "知识检索", icon: Search },
   { to: "/settings", label: "系统配置", icon: Settings2 },
   { to: "/status", label: "运行状态", icon: Activity },
+  { to: "/about", label: "关于", icon: Info },
 ];
 
 const pageMeta: Record<string, { title: string }> = {
@@ -36,6 +38,7 @@ const pageMeta: Record<string, { title: string }> = {
   "/search": { title: "知识检索" },
   "/settings": { title: "系统配置" },
   "/status": { title: "运行状态" },
+  "/about": { title: "关于" },
 };
 
 function BrandMark() {

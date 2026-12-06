@@ -737,8 +737,8 @@ a {
   .sidebar-toggle,
   .sidebar-footer { display: none; }
   .brand-mark { width: 28px; height: 28px; }
-  .nav-links { width: auto; padding: 0; display: flex; gap: 3px; }
-  .nav-link { width: 40px; height: 38px; padding: 0; justify-content: center; }
+  .nav-links { width: auto; min-width: 0; overflow-x: auto; padding: 0; display: flex; gap: 3px; }
+  .nav-link { flex: 0 0 auto; width: 40px; height: 38px; padding: 0; justify-content: center; }
   .nav-link > span { display: none; }
   .nav-link--separated { margin-top: 0; }
   .nav-link--separated::before { display: none; }
