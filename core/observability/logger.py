@@ -1,9 +1,12 @@
 from __future__ import annotations
 import csv
+from http import HTTPStatus
 import io
 import logging
+import os
 import re
 import shutil
+import sys
 import threading
 import unicodedata
 from datetime import datetime, timezone
@@ -168,6 +171,89 @@ def _console_row(fields: tuple[str, ...] | list[str], widths: tuple[int, ...]) -
             text = _wrap_console_text(text, width - 1)[0] + "…"
         cells.append(text + " " * (width - _display_width(text)))
     return " │ ".join(cells)
+
+
+_PID_PATTERN = re.compile(r"\[(\d+)\]")
+_ACCESS_STATUS_COLOR = {
+    2: "\x1b[32m",
+    3: "\x1b[33m",
+    4: "\x1b[31m",
+    5: "\x1b[31m",
+}
+_LEVEL_COLOR = {
+    "DEBUG": "\x1b[36m",
+    "INFO": "\x1b[32m",
+    "WARNING": "\x1b[33m",
+    "ERROR": "\x1b[31m",
+    "CRITICAL": "\x1b[31m",
+}
+
+
+class CleanConsoleFormatter(TSVFormatter):
+    """仿照 kemo-adapter-api / Uvicorn 的简洁彩色终端日志，不绘制表格框线。"""
+
+    def __init__(
+        self,
+        secrets: tuple[str, ...] = (),
+        *,
+        use_color: bool | None = None,
+    ) -> None:
+        super().__init__(secrets)
+        self._use_color = use_color
+
+    def _color_enabled(self) -> bool:
+        if self._use_color is not None:
+            return self._use_color
+        if os.environ.get("NO_COLOR"):
+            return False
+        if os.environ.get("FORCE_COLOR"):
+            return True
+        stream = getattr(sys, "stderr", None)
+        return bool(stream and hasattr(stream, "isatty") and stream.isatty())
+
+    def format(self, record: logging.LogRecord) -> str:
+        level_name = "ERROR" if record.levelno >= logging.ERROR else record.levelname
+        padded_colon = f"{level_name}:".ljust(10)
+        color = self._color_enabled()
+        if color:
+            code = _LEVEL_COLOR.get(level_name, "")
+            prefix = f"{code}{level_name}\x1b[0m:" + (" " * max(1, 9 - len(level_name)))
+        else:
+            prefix = padded_colon
+
+        if (
+            record.name == "uvicorn.access"
+            and isinstance(record.args, tuple)
+            and len(record.args) == 5
+        ):
+            client_addr, method, target, http_version, status = record.args
+            safe_target = redact_log_text(target, self.secrets, limit=_MAX_DETAIL_LENGTH * 2)
+            status_code = int(status) if isinstance(status, int) else 0
+            try:
+                phrase = HTTPStatus(status_code).phrase if status_code else ""
+            except ValueError:
+                phrase = ""
+            status_text = f"{status_code} {phrase}".strip()
+            if color and status_code:
+                scolor = _ACCESS_STATUS_COLOR.get(status_code // 100, "")
+                status_text = f"{scolor}{status_text}\x1b[0m"
+            return f'{prefix}{client_addr} - "{method} {safe_target} HTTP/{http_version}" {status_text}'
+
+        # Avoid inheriting TSVFormatter.format(); use standard logging formatting + redaction.
+        raw_message = logging.Formatter.format(self, record)
+        message = redact_log_text(raw_message, self.secrets, limit=_MAX_DETAIL_LENGTH * 2)
+        action = getattr(record, "action", "console")
+        elapsed = getattr(record, "elapsed_ms", "-")
+        if action != "console":
+            message = f"[{action}] {message}"
+        if elapsed != "-":
+            message = f"{message} ({elapsed} ms)"
+        if color:
+            message = _PID_PATTERN.sub(
+                lambda match: f"[\x1b[36m{match.group(1)}\x1b[0m]",
+                message,
+            )
+        return f"{prefix}{message}"
 
 
 class ConsoleTableFormatter(TSVFormatter):

@@ -1,15 +1,38 @@
 from __future__ import annotations
+from collections import OrderedDict
 import os
 import threading
 from pathlib import Path
 from typing import Any, Sequence
 import numpy as np
+from core.common.cache import file_revision
 from core.rag.errors import FaissUnavailableError, IndexIntegrityError
 
 try:
     import faiss
 except ImportError:  # pragma: no cover - covered by runtime dependency checks
     faiss = None  # type: ignore[assignment]
+
+_INDEX_CACHE_LOCK = threading.Lock()
+_INDEX_CACHE: OrderedDict[tuple[str, int], tuple[tuple, Any, frozenset[int]]] = OrderedDict()
+_INDEX_CACHE_MAX_ENTRIES = 64
+
+
+def _cached_index_ids(index: Any) -> frozenset[int]:
+    return frozenset(int(value) for value in faiss.vector_to_array(index.id_map).tolist())
+
+
+def _store_index_cache(path: Path, dimensions: int, index: Any, ids: frozenset[int]) -> None:
+    try:
+        key = (str(path.resolve()), dimensions)
+        rev = file_revision(path)
+    except OSError:
+        return
+    with _INDEX_CACHE_LOCK:
+        _INDEX_CACHE[key] = (rev, index, ids)
+        _INDEX_CACHE.move_to_end(key)
+        while len(_INDEX_CACHE) > _INDEX_CACHE_MAX_ENTRIES:
+            _INDEX_CACHE.popitem(last=False)
 
 
 class FaissIndexManager:
@@ -30,6 +53,7 @@ class FaissIndexManager:
         self.dimensions = dimensions
         self._lock = threading.RLock()
         self._index: Any | None = None
+        self._ids_cache: frozenset[int] | None = None
         if autoload and self.index_path.exists():
             self.load()
         else:
@@ -43,10 +67,12 @@ class FaissIndexManager:
     @property
     def ids(self) -> set[int]:
         with self._lock:
+            if self._ids_cache is not None:
+                return set(self._ids_cache)
             index = self._require_index()
-            return {
-                int(value) for value in faiss.vector_to_array(index.id_map).tolist()
-            }
+            cached = _cached_index_ids(index)
+            self._ids_cache = cached
+            return set(cached)
 
     def create(self, *, persist: bool = False) -> None:
         """创建空的精确内积索引。"""
@@ -55,10 +81,27 @@ class FaissIndexManager:
             new_index = self._new_index()
             if persist:
                 self._persist(new_index)
+                _store_index_cache(self.index_path, self.dimensions, new_index, frozenset())
             self._index = new_index
+            self._ids_cache = frozenset()
 
     def load(self) -> None:
-        """从磁盘加载并校验索引类型和维度。"""
+        """从磁盘加载并校验索引类型和维度；命中未变更文件指纹时复用内存索引。"""
+
+        cache_key = (str(self.index_path.resolve()), self.dimensions)
+        try:
+            rev = file_revision(self.index_path)
+        except OSError:
+            rev = None
+        if rev is not None and (len(rev) <= 2 or rev[1] != "missing"):
+            with _INDEX_CACHE_LOCK:
+                hit = _INDEX_CACHE.get(cache_key)
+                if hit is not None and hit[0] == rev:
+                    _INDEX_CACHE.move_to_end(cache_key)
+                    with self._lock:
+                        self._index = hit[1]
+                        self._ids_cache = hit[2]
+                    return
 
         with self._lock:
             try:
@@ -68,13 +111,20 @@ class FaissIndexManager:
                     f"无法加载 FAISS 索引：{self.index_path}: {exc}"
                 ) from exc
             self._validate_index(loaded)
+            ids = _cached_index_ids(loaded)
             self._index = loaded
+            self._ids_cache = ids
+            _store_index_cache(self.index_path, self.dimensions, loaded, ids)
 
     def save(self) -> None:
         """将当前索引原子写入磁盘。"""
 
         with self._lock:
-            self._persist(self._require_index())
+            index = self._require_index()
+            self._persist(index)
+            ids = self._ids_cache if self._ids_cache is not None else _cached_index_ids(index)
+            self._ids_cache = ids
+            _store_index_cache(self.index_path, self.dimensions, index, ids)
 
     def add(
         self,
@@ -107,6 +157,9 @@ class FaissIndexManager:
             candidate.add_with_ids(matrix, np.asarray(ids, dtype=np.int64))
             self._persist(candidate)
             self._index = candidate
+            new_ids = _cached_index_ids(candidate)
+            self._ids_cache = new_ids
+            _store_index_cache(self.index_path, self.dimensions, candidate, new_ids)
 
     def delete(self, vector_ids: Sequence[int]) -> int:
         """物理删除指定向量并返回实际删除数量。"""
@@ -120,6 +173,9 @@ class FaissIndexManager:
             if removed:
                 self._persist(candidate)
                 self._index = candidate
+                new_ids = _cached_index_ids(candidate)
+                self._ids_cache = new_ids
+                _store_index_cache(self.index_path, self.dimensions, candidate, new_ids)
             return removed
 
     def replace(
@@ -159,6 +215,9 @@ class FaissIndexManager:
                 candidate.add_with_ids(matrix, np.asarray(new_ids, dtype=np.int64))
             self._persist(candidate)
             self._index = candidate
+            cached_ids = _cached_index_ids(candidate)
+            self._ids_cache = cached_ids
+            _store_index_cache(self.index_path, self.dimensions, candidate, cached_ids)
             return removed
 
     def search(
@@ -208,6 +267,9 @@ class FaissIndexManager:
                 candidate.add_with_ids(matrix, np.asarray(ids, dtype=np.int64))
             self._persist(candidate)
             self._index = candidate
+            new_ids = frozenset(ids)
+            self._ids_cache = new_ids
+            _store_index_cache(self.index_path, self.dimensions, candidate, new_ids)
 
     def _new_index(self) -> Any:
         return faiss.IndexIDMap2(faiss.IndexFlatIP(self.dimensions))

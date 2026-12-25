@@ -32,6 +32,7 @@ def _document_filters(
     search: str | None,
     graph_status: str | None = None,
     rag_status: str | None = None,
+    read_only: bool = False,
 ) -> tuple[str, list[str]]:
     """Filter source records by original-file directory and build status."""
 
@@ -47,20 +48,22 @@ def _document_filters(
     elif status == "active":
         clauses.append("exists_status = 'active'")
 
+    path_field = "relative_path" if read_only else "library_path"
     if directory is not None:
         if not isinstance(directory, str) or "\\" in directory or ".." in Path(directory).parts:
             raise ValueError("directory 必须是库内相对目录")
         if directory:
-            clauses.append("library_path LIKE ? ESCAPE '\\'")
+            clauses.append(f"{path_field} LIKE ? ESCAPE '\\'")
             parameters.append(f"{_escape_like(directory.rstrip('/'))}/%")
         else:
-            clauses.append("library_path NOT LIKE '%/%'")
+            clauses.append(f"{path_field} NOT LIKE '%/%'")
 
     if search is not None and not isinstance(search, str):
         raise ValueError("search 必须是字符串")
     if search is not None and search.strip():
         term = _escape_like(search.strip().casefold())
-        clauses.append("LOWER(COALESCE(library_path, original_path)) LIKE ? ESCAPE '\\'")
+        field = "relative_path || ' ' || COALESCE(library_path, '')" if read_only else "COALESCE(library_path, original_path)"
+        clauses.append(f"LOWER({field}) LIKE ? ESCAPE '\\'")
         parameters.append(f"%{term}%")
 
     for field, value, label in (
@@ -175,6 +178,8 @@ class DocumentService:
                 include_summary=include_summary,
             )
 
+        if self.context.paths.read_only:
+            return loader()
         return READ_CACHE.get_or_load(
             cache_key,
             lambda: database_revision(self.context.paths.sources_db),
@@ -206,6 +211,7 @@ class DocumentService:
             return result
 
         where_sql, parameters = _document_filters(
+            read_only=self.context.paths.read_only,
             status=status,
             directory=directory,
             search=search,

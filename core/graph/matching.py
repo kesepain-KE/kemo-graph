@@ -21,49 +21,60 @@ _MIN_PARTIAL_MATCH_LENGTH = 2
 
 _MAX_SUMMARY_FALLBACK_NODES = 20
 
-def _get_neighbors(
+def _get_neighbors_batch(
     connection: sqlite3.Connection,
-    node_id: str,
+    node_ids: list[str],
     direction: str,
-) -> list[tuple[_Node, dict[str, Any], str]]:
-    neighbors: list[tuple[_Node, dict[str, Any], str]] = []
-    if direction in {"forward", "both"}:
-        rows = connection.execute(
-            """
-            SELECT
-                e.edge_id, e.source_node_id, e.relation, e.target_node_id,
-                e.weight, e.support_count,
-                n.node_id, n.keyword, n.summary, n.aliases, n.tags,
-                n.weight, n.ref_count
-            FROM edges e
-            JOIN nodes n ON n.node_id = e.target_node_id
-            WHERE e.source_node_id = ?
-            ORDER BY e.edge_id
-            """,
-            (node_id,),
-        ).fetchall()
-        neighbors.extend(
-            (_node_from_row(row), _edge_from_row(row), "forward") for row in rows
-        )
-    if direction in {"backward", "both"}:
-        rows = connection.execute(
-            """
-            SELECT
-                e.edge_id, e.source_node_id, e.relation, e.target_node_id,
-                e.weight, e.support_count,
-                n.node_id, n.keyword, n.summary, n.aliases, n.tags,
-                n.weight, n.ref_count
-            FROM edges e
-            JOIN nodes n ON n.node_id = e.source_node_id
-            WHERE e.target_node_id = ?
-            ORDER BY e.edge_id
-            """,
-            (node_id,),
-        ).fetchall()
-        neighbors.extend(
-            (_node_from_row(row), _edge_from_row(row), "backward") for row in rows
-        )
-    return neighbors
+) -> dict[str, list[tuple[_Node, dict[str, Any], str]]]:
+    by_node: dict[str, list[tuple[_Node, dict[str, Any], str]]] = {
+        node_id: [] for node_id in node_ids
+    }
+    if not node_ids:
+        return by_node
+    chunk_size = 400
+    for start in range(0, len(node_ids), chunk_size):
+        chunk = tuple(node_ids[start : start + chunk_size])
+        placeholders = ",".join("?" for _ in chunk)
+        if direction in {"forward", "both"}:
+            rows = connection.execute(
+                f"""
+                SELECT
+                    e.edge_id, e.source_node_id, e.relation, e.target_node_id,
+                    e.weight, e.support_count,
+                    n.node_id, n.keyword, n.summary, n.aliases, n.tags,
+                    n.weight, n.ref_count
+                FROM edges e
+                JOIN nodes n ON n.node_id = e.target_node_id
+                WHERE e.source_node_id IN ({placeholders})
+                ORDER BY e.source_node_id, e.edge_id
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                by_node[str(row["source_node_id"])].append(
+                    (_node_from_row(row), _edge_from_row(row), "forward")
+                )
+        if direction in {"backward", "both"}:
+            rows = connection.execute(
+                f"""
+                SELECT
+                    e.edge_id, e.source_node_id, e.relation, e.target_node_id,
+                    e.weight, e.support_count,
+                    n.node_id, n.keyword, n.summary, n.aliases, n.tags,
+                    n.weight, n.ref_count
+                FROM edges e
+                JOIN nodes n ON n.node_id = e.source_node_id
+                WHERE e.target_node_id IN ({placeholders})
+                ORDER BY e.target_node_id, e.edge_id
+                """,
+                chunk,
+            ).fetchall()
+            for row in rows:
+                by_node[str(row["target_node_id"])].append(
+                    (_node_from_row(row), _edge_from_row(row), "backward")
+                )
+    return by_node
+
 
 def _node_from_row(row: sqlite3.Row) -> _Node:
     return _Node(

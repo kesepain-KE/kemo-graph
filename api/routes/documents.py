@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 import tempfile
 from pathlib import Path
 from typing import Annotated, Literal
@@ -120,7 +121,8 @@ async def post_import(
 ) -> dict:
     with tempfile.TemporaryDirectory(prefix="kemo-graph-import-") as temporary_dir:
         filename, staged = await _stage_uploaded_document(file, Path(temporary_dir))
-        result = service.import_document(
+        result = await asyncio.to_thread(
+            service.import_document,
             staged,
             ingest_after_import=ingest_after_import,
             **({"directory": directory} if directory is not None else {}),

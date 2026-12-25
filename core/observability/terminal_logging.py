@@ -11,12 +11,17 @@ from core.observability.logger import DailyTSVLogger, redact_log_text
 from core.common.cache import file_revision
 
 def configure_console_logging(settings) -> None:
-    """使用 YAML 中的标准 logging 配置输出可读终端表格。"""
+    """使用 YAML 中的标准 logging 配置输出简洁终端日志。"""
     config = yaml.safe_load((PROJECT_ROOT / "config" / "logging.yaml").read_text(encoding="utf-8"))
     config["root"]["level"] = settings.log_level
-    config["formatters"]["table"]["secrets"] = (
-        settings.kemo.api_key, os.getenv(settings.kemo.api_key_env, ""),
+    secrets = (
+        settings.kemo.api_key,
+        os.getenv(settings.kemo.api_key_env, ""),
     )
+    formatters = config.get("formatters") or {}
+    for key in ("console", "table"):
+        if key in formatters and isinstance(formatters[key], dict):
+            formatters[key]["secrets"] = secrets
     logging.config.dictConfig(config)
 
 class TerminalLogHandler(logging.Handler):
@@ -97,7 +102,7 @@ class TerminalLogHandler(logging.Handler):
                 try:
                     # load_config may emit validation warnings through Python
                     # logging.  The _refreshing guard prevents recursion.
-                    refreshed = load_config(self._config_path)
+                    refreshed = load_config(self._config_path, create_missing=False)
                 except Exception:
                     # Keep the last known-good sink and secrets.  Record the
                     # revision so a malformed file is not reparsed for every

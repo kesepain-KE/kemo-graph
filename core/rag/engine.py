@@ -54,10 +54,49 @@ class RAGEngine:
             self.settings.log_level,
         )
         self.auxiliary = RAGAuxiliary(self)
-        self._prune_stale_auxiliary_embeddings()
-        self._ensure_index_consistency()
-        self._ensure_entity_index_consistency()
-        self._ensure_community_index_consistency()
+        self._init_indexes_verified()
+
+    def _init_indexes_verified(self) -> None:
+        from core.common.cache import READ_CACHE, databases_revision, files_revision
+
+        def revision():
+            dbs = databases_revision(self.paths.graph_db, self.paths.rag_db)
+            if dbs is None:
+                return None
+            return (
+                dbs,
+                files_revision(
+                    self.paths.faiss_index,
+                    self.paths.entity_faiss_index,
+                    self.paths.community_faiss_index,
+                ),
+            )
+
+        def verify_and_load() -> bool:
+            self._prune_stale_auxiliary_embeddings()
+            self._ensure_index_consistency()
+            self._ensure_entity_index_consistency()
+            self._ensure_community_index_consistency()
+            return True
+
+        verified = READ_CACHE.get_or_load(
+            (
+                "rag-indexes-verified",
+                str(self.paths.data_dir.resolve()),
+                self.settings.models.embedding,
+                self.settings.models.embedding_dimensions,
+            ),
+            revision,
+            verify_and_load,
+            ttl=60,
+        )
+        if verified:
+            if self.paths.faiss_index.exists():
+                self.index.load()
+            if self.paths.entity_faiss_index.exists():
+                self.entity_index.load()
+            if self.paths.community_faiss_index.exists():
+                self.community_index.load()
 
     def query(self, query: str, *, top_k: int | None=None, threshold: float | None=None, score_multipliers: Mapping[str, float] | None=None, prepared_query: PreparedQuery | None=None) -> dict[str, Any]:
         return query_ops.query(self, query, top_k=top_k, threshold=threshold, score_multipliers=score_multipliers, prepared_query=prepared_query)

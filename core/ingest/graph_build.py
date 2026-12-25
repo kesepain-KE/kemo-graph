@@ -416,9 +416,12 @@ def _extract_graph_structured(self, record: _SourceRecord, text: str) -> None:
 
         mention_by_local: dict[str, str] = {}
         node_by_local: dict[str, str] = {}
+        node_index = _DraftNodeIndex(connection)
         for entity in prepared.entities:
             mention_id = str(uuid4())
-            node_id = _match_or_create_draft_node(connection, entity)
+            node_id = _match_or_create_draft_node(
+                connection, entity, node_index=node_index
+            )
             mention_by_local[entity.local_id] = mention_id
             node_by_local[entity.local_id] = node_id
             new_node_ids.add(node_id)
@@ -617,9 +620,68 @@ def _extract_graph_sections(
     ) as executor:
         return list(executor.map(extract_one, indexed))
 
+class _DraftNodeIndex:
+    """单次构图事务内的规范节点词汇倒排索引，消除逐实体全表扫描。"""
+
+    def __init__(self, connection: sqlite3.Connection) -> None:
+        self._records: dict[str, tuple[str, str, list[str], str | None]] = {}
+        self._by_term: dict[str, set[str]] = {}
+        rows = connection.execute(
+            "SELECT node_id, keyword, summary, aliases, tags FROM nodes"
+        ).fetchall()
+        for row in rows:
+            node_id = str(row["node_id"])
+            aliases = _load_json_string_list(row["aliases"], node_id, "aliases")
+            self._index_record(
+                node_id,
+                str(row["keyword"] or ""),
+                str(row["summary"] or ""),
+                aliases,
+                row["tags"],
+            )
+
+    def _index_record(
+        self,
+        node_id: str,
+        keyword: str,
+        summary: str,
+        aliases: list[str],
+        tags_json: str | None,
+    ) -> None:
+        self._records[node_id] = (keyword, summary, aliases, tags_json)
+        for value in (keyword, *aliases):
+            term = _semantic_key(value)
+            if term:
+                self._by_term.setdefault(term, set()).add(node_id)
+
+    def match(
+        self, terms: set[str]
+    ) -> list[tuple[str, str, str, list[str], str | None]]:
+        matched_ids: set[str] = set()
+        for term in terms:
+            matched_ids.update(self._by_term.get(term, ()))
+        return [
+            (node_id, *self._records[node_id])
+            for node_id in matched_ids
+            if node_id in self._records
+        ]
+
+    def update(
+        self,
+        node_id: str,
+        keyword: str,
+        summary: str,
+        aliases: list[str],
+        tags_json: str,
+    ) -> None:
+        self._index_record(node_id, keyword, summary, aliases, tags_json)
+
+
 def _match_or_create_draft_node(
     connection: sqlite3.Connection,
     entity: DraftEntity,
+    *,
+    node_index: _DraftNodeIndex | None = None,
 ) -> str:
     """将来源实体投影到规范节点；只对唯一的完全同义项自动复用。
 
@@ -633,29 +695,40 @@ def _match_or_create_draft_node(
         for value in (entity.keyword, *entity.aliases)
         if _semantic_key(value)
     }
-    candidates: list[tuple[sqlite3.Row, list[str], list[str]]] = []
-    rows = connection.execute(
-        "SELECT node_id, keyword, summary, aliases, tags FROM nodes"
-    ).fetchall()
-    for row in rows:
-        aliases = _load_json_string_list(row["aliases"], row["node_id"], "aliases")
-        node_terms = {
-            _semantic_key(value)
-            for value in (row["keyword"], *aliases)
-            if _semantic_key(value)
-        }
-        if entity_terms.intersection(node_terms):
-            tags = _load_json_string_list(row["tags"], row["node_id"], "tags")
-            candidates.append((row, aliases, tags))
+    candidates: list[tuple[str, str, str, list[str], str | None]] = []
+    if node_index is not None:
+        candidates = node_index.match(entity_terms)
+    else:
+        rows = connection.execute(
+            "SELECT node_id, keyword, summary, aliases, tags FROM nodes"
+        ).fetchall()
+        for row in rows:
+            node_id = str(row["node_id"])
+            aliases = _load_json_string_list(row["aliases"], node_id, "aliases")
+            node_terms = {
+                _semantic_key(value)
+                for value in (row["keyword"], *aliases)
+                if _semantic_key(value)
+            }
+            if entity_terms.intersection(node_terms):
+                candidates.append(
+                    (
+                        node_id,
+                        str(row["keyword"] or ""),
+                        str(row["summary"] or ""),
+                        aliases,
+                        row["tags"],
+                    )
+                )
 
     if len(candidates) == 1:
-        selected, existing_aliases, existing_tags = candidates[0]
+        selected_id, selected_keyword, existing_summary, existing_aliases, tags_json = candidates[0]
+        existing_tags = _load_json_string_list(tags_json, selected_id, "tags")
         aliases_to_merge = [*existing_aliases, *entity.aliases]
-        if _semantic_key(entity.keyword) != _semantic_key(selected["keyword"]):
+        if _semantic_key(entity.keyword) != _semantic_key(selected_keyword):
             aliases_to_merge.append(entity.keyword)
         merged_aliases = _unique_texts(aliases_to_merge)
-        merged_tags = _unique_texts([*existing_tags, *entity.tags])
-        existing_summary = str(selected["summary"] or "")
+        merged_tags_json = json.dumps(_unique_texts([*existing_tags, *entity.tags]), ensure_ascii=False)
         summary = (
             entity.summary
             if len(entity.summary.strip()) > len(existing_summary.strip())
@@ -670,15 +743,25 @@ def _match_or_create_draft_node(
             (
                 summary,
                 json.dumps(merged_aliases, ensure_ascii=False),
-                json.dumps(merged_tags, ensure_ascii=False),
+                merged_tags_json,
                 _now_iso(),
-                selected["node_id"],
+                selected_id,
             ),
         )
-        return str(selected["node_id"])
+        if node_index is not None:
+            node_index.update(
+                selected_id,
+                selected_keyword,
+                summary,
+                merged_aliases,
+                merged_tags_json,
+            )
+        return selected_id
 
     node_id = str(uuid4())
     now = _now_iso()
+    aliases_list = _unique_texts(entity.aliases)
+    tags_json = json.dumps(_unique_texts(entity.tags), ensure_ascii=False)
     connection.execute(
         """
         INSERT INTO nodes (
@@ -690,12 +773,14 @@ def _match_or_create_draft_node(
             node_id,
             entity.keyword,
             entity.summary,
-            json.dumps(_unique_texts(entity.aliases), ensure_ascii=False),
-            json.dumps(_unique_texts(entity.tags), ensure_ascii=False),
+            json.dumps(aliases_list, ensure_ascii=False),
+            tags_json,
             now,
             now,
         ),
     )
+    if node_index is not None:
+        node_index.update(node_id, entity.keyword, entity.summary, aliases_list, tags_json)
     return node_id
 
 def _match_or_create_edge(
@@ -731,52 +816,81 @@ def _recalculate_edges(
     connection: sqlite3.Connection,
     edge_ids: set[str],
 ) -> None:
-    for edge_id in edge_ids:
-        aggregate = connection.execute(
-            """
-            SELECT COUNT(*) AS support_count,
+    if not edge_ids:
+        return
+    ordered_ids = list(edge_ids)
+    counts: dict[str, tuple[int, float]] = {}
+    for start in range(0, len(ordered_ids), 400):
+        chunk = tuple(ordered_ids[start : start + 400])
+        placeholders = ",".join("?" for _ in chunk)
+        for row in connection.execute(
+            f"""
+            SELECT edge_id, COUNT(*) AS support_count,
                    MAX(evidence_weight) AS weight
-            FROM edge_sources WHERE edge_id = ?
+            FROM edge_sources WHERE edge_id IN ({placeholders})
+            GROUP BY edge_id
             """,
-            (edge_id,),
-        ).fetchone()
-        if int(aggregate["support_count"]) == 0:
-            connection.execute("DELETE FROM edges WHERE edge_id = ?", (edge_id,))
-        else:
-            connection.execute(
-                "UPDATE edges SET support_count = ?, weight = ? WHERE edge_id = ?",
-                (
-                    int(aggregate["support_count"]),
-                    float(aggregate["weight"]),
-                    edge_id,
-                ),
+            chunk,
+        ).fetchall():
+            counts[str(row["edge_id"])] = (
+                int(row["support_count"]),
+                float(row["weight"]),
             )
+    to_delete = [(edge_id,) for edge_id in ordered_ids if edge_id not in counts]
+    to_update = [
+        (counts[edge_id][0], counts[edge_id][1], edge_id)
+        for edge_id in ordered_ids
+        if edge_id in counts
+    ]
+    if to_delete:
+        connection.executemany("DELETE FROM edges WHERE edge_id = ?", to_delete)
+    if to_update:
+        connection.executemany(
+            "UPDATE edges SET support_count = ?, weight = ? WHERE edge_id = ?",
+            to_update,
+        )
 
 def _recalculate_nodes(
     connection: sqlite3.Connection,
     node_ids: set[str],
 ) -> set[str]:
-    orphan_node_ids: set[str] = set()
-    for node_id in node_ids:
-        aggregate = connection.execute(
-            """
-            SELECT COUNT(*) AS ref_count,
+    if not node_ids:
+        return set()
+    ordered_ids = list(node_ids)
+    counts: dict[str, tuple[int, float]] = {}
+    for start in range(0, len(ordered_ids), 400):
+        chunk = tuple(ordered_ids[start : start + 400])
+        placeholders = ",".join("?" for _ in chunk)
+        for row in connection.execute(
+            f"""
+            SELECT node_id, COUNT(*) AS ref_count,
                    MAX(evidence_weight) AS weight
-            FROM node_sources WHERE node_id = ?
+            FROM node_sources WHERE node_id IN ({placeholders})
+            GROUP BY node_id
             """,
-            (node_id,),
-        ).fetchone()
-        ref_count = int(aggregate["ref_count"])
-        if ref_count == 0:
-            connection.execute("DELETE FROM nodes WHERE node_id = ?", (node_id,))
-            orphan_node_ids.add(node_id)
-        else:
-            connection.execute(
-                """
-                UPDATE nodes
-                SET ref_count = ?, weight = ?, updated_at = ?
-                WHERE node_id = ?
-                """,
-                (ref_count, float(aggregate["weight"]), _now_iso(), node_id),
+            chunk,
+        ).fetchall():
+            counts[str(row["node_id"])] = (
+                int(row["ref_count"]),
+                float(row["weight"]),
             )
+    orphan_node_ids = {node_id for node_id in ordered_ids if node_id not in counts}
+    now = _now_iso()
+    to_delete = [(node_id,) for node_id in orphan_node_ids]
+    to_update = [
+        (counts[node_id][0], counts[node_id][1], now, node_id)
+        for node_id in ordered_ids
+        if node_id not in orphan_node_ids
+    ]
+    if to_delete:
+        connection.executemany("DELETE FROM nodes WHERE node_id = ?", to_delete)
+    if to_update:
+        connection.executemany(
+            """
+            UPDATE nodes
+            SET ref_count = ?, weight = ?, updated_at = ?
+            WHERE node_id = ?
+            """,
+            to_update,
+        )
     return orphan_node_ids

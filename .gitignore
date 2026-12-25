@@ -12,6 +12,7 @@ venv/
 
 # Local application configuration (contains credentials)
 /config/config.yaml
+/config/web-stores.yaml
 
 # Node (web/)
 node_modules/

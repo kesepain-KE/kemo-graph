@@ -458,7 +458,7 @@ class RAGAuxiliary:
             graph.close()
         connection = connect_rag(self.engine.paths)
         try:
-            connection.execute("BEGIN IMMEDIATE")
+            stale_by_table: list[tuple[str, list[int]]] = []
             for table, id_column, expected_hashes in (
                 ("entity_embeddings", "node_id", entity_hashes),
                 ("community_embeddings", "group_id", community_hashes),
@@ -479,14 +479,19 @@ class RAGAuxiliary:
                     )
                 ]
                 if stale_ids:
+                    stale_by_table.append((table, stale_ids))
+            if stale_by_table:
+                connection.execute("BEGIN IMMEDIATE")
+                for table, stale_ids in stale_by_table:
                     placeholders = ",".join("?" for _ in stale_ids)
                     connection.execute(
                         f"DELETE FROM {table} WHERE vector_id IN ({placeholders})",
                         tuple(stale_ids),
                     )
-            connection.commit()
+                connection.commit()
         except Exception:
-            connection.rollback()
+            if connection.in_transaction:
+                connection.rollback()
             raise
         finally:
             connection.close()
@@ -505,8 +510,16 @@ class RAGAuxiliary:
             rag.close()
         graph = connect_graph(self.engine.paths)
         try:
+            current_flagged = {
+                str(row["node_id"])
+                for row in graph.execute(
+                    "SELECT node_id FROM nodes WHERE has_entity_embedding = 1"
+                ).fetchall()
+            }
+            if current_flagged == node_ids:
+                return
             graph.execute("BEGIN IMMEDIATE")
-            graph.execute("UPDATE nodes SET has_entity_embedding = 0")
+            graph.execute("UPDATE nodes SET has_entity_embedding = 0 WHERE has_entity_embedding != 0")
             if node_ids:
                 placeholders = ",".join("?" for _ in node_ids)
                 graph.execute(

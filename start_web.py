@@ -322,9 +322,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     service_url = _service_url(args.host, args.port)
     if _listener_is_active(args.host, args.port):
         if _is_kemo_graph_service(args.host, args.port):
-            LOGGER.info("kemo-graph Web 已在运行：%s", service_url)
+            print(f"[KEMO] kemo-graph Web 已在运行: {service_url}", flush=True)
             return 0
-        LOGGER.error("kemo-graph Web 启动失败：%s:%s 已被其他程序占用。", args.host, args.port)
+        print(f"[ERROR] kemo-graph Web 启动失败：{args.host}:{args.port} 已被其他程序占用。", file=sys.stderr)
         return 2
 
     application = create_app(
@@ -359,18 +359,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         config_path=application.state.kemo_context.config_path,
     ) as terminal:
         terminal.log("start_web", "launch", f"pid={os.getpid()}, address={service_url}")
-        LOGGER.info("kemo-graph Web 正在启动：%s", service_url)
+        print("[KEMO] Starting kemo-graph Web...", flush=True)
+        print(f"[KEMO] Web 管理端: {service_url}", flush=True)
+        print("[KEMO] 运行日志将持续写入持久化 TSV 文件。", flush=True)
         try:
             try:
                 server.run()
             except KeyboardInterrupt:
-                UVICORN_LOGGER.info("已收到 Ctrl+C，kemo-graph Web 服务已安全停止。")
+                print("\n[KEMO] kemo-graph Web 服务已安全停止。", flush=True)
             except asyncio.CancelledError:
                 # 部分 Python/uvicorn 组合会在正常信号关闭后直接抛出
                 # CancelledError；仅当服务器已进入退出状态时将其视为正常关闭。
                 if not server.should_exit:
                     raise
-                UVICORN_LOGGER.info("kemo-graph Web 服务已安全停止。")
+                print("\n[KEMO] kemo-graph Web 服务已安全停止。", flush=True)
             return 0
         finally:
             remove_runtime_state(os.getpid())

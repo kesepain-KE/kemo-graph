@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import logging
 from copy import deepcopy
 from pathlib import Path
+import threading
 from typing import Any
 from core.common.cache import READ_CACHE, file_revision
 import yaml
@@ -15,23 +17,40 @@ from core.settings.defaults import default_config_dict, write_default_config
 from core.settings.writer import write_config as write_config
 
 LOGGER = logging.getLogger(__name__)
+_CONFIG_CACHE_LOCK = threading.Lock()
+_VALIDATED_CONFIG_CACHE: OrderedDict[str, tuple[tuple, AppConfig]] = OrderedDict()
+_CONFIG_CACHE_MAX = 32
+
 
 def load_config(
     config_path: Path | str = DEFAULT_CONFIG_PATH,
+    *, create_missing: bool = True,
 ) -> AppConfig:
     """安全读取 YAML 配置，缺失字段兜底，非法字段回退并记录警告。"""
 
     path = Path(config_path)
     if path.suffix.lower() not in {".yaml", ".yml"}:
         raise ConfigLoadError(f"配置文件必须使用 .yaml 或 .yml：{path}")
+
+    resolved_key = str(path.resolve())
+    if path.exists():
+        rev = file_revision(path)
+        with _CONFIG_CACHE_LOCK:
+            cached = _VALIDATED_CONFIG_CACHE.get(resolved_key)
+            if cached is not None and cached[0] == rev:
+                _VALIDATED_CONFIG_CACHE.move_to_end(resolved_key)
+                return cached[1].model_copy(deep=True)
+
     def read_text():
         return READ_CACHE.get_or_load(
-            ("config-text", str(path.resolve())), lambda: file_revision(path),
+            ("config-text", resolved_key), lambda: file_revision(path),
             lambda: path.read_text(encoding="utf-8"),
         )
 
     text = read_text() if path.exists() else ""
     if not text.strip():
+        if not create_missing:
+            raise ConfigLoadError("配置文件为空或不存在")
         write_default_config(path)
         LOGGER.warning("已创建默认配置，请检查并修改 %s", path)
         text = read_text()
@@ -48,7 +67,17 @@ def load_config(
 
     defaults = default_config_dict()
     merged = _deep_merge(defaults, _migrate_legacy_provider_config(raw_config))
-    return _validate_with_fallback(merged, defaults)
+    validated = _validate_with_fallback(merged, defaults)
+    try:
+        rev_after = file_revision(path)
+        with _CONFIG_CACHE_LOCK:
+            _VALIDATED_CONFIG_CACHE[resolved_key] = (rev_after, validated)
+            _VALIDATED_CONFIG_CACHE.move_to_end(resolved_key)
+            while len(_VALIDATED_CONFIG_CACHE) > _CONFIG_CACHE_MAX:
+                _VALIDATED_CONFIG_CACHE.popitem(last=False)
+    except OSError:
+        pass
+    return validated.model_copy(deep=True)
 
 
 def _validate_with_fallback(

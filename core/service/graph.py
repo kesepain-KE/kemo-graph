@@ -236,6 +236,8 @@ class GraphService:
         self.context._require_available("graph")
         connection = connect_graph(self.context.paths)
         try:
+            if self.context.paths.read_only:
+                return search_nodes(connection, query, limit=limit, offset=offset, literal=True)
             prepare_node_search(connection)
             return search_nodes(connection, query, limit=limit, offset=offset)
         finally:

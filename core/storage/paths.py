@@ -22,6 +22,7 @@ class DatabasePaths:
     entity_faiss_index: Path
     community_faiss_index: Path
     rerank_cache: Path
+    read_only: bool = False
 
 
 def get_database_paths(data_dir: Path | str) -> DatabasePaths:

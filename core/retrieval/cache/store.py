@@ -48,7 +48,6 @@ class SearchCache:
         connection = connect_search_cache(self.paths)
         now = _now_iso()
         try:
-            connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 "SELECT * FROM search_cache WHERE cache_key = ?",
                 (cache_key,),
@@ -56,8 +55,8 @@ class SearchCache:
             if row is None or (
                 state_hash is not None and str(row["state_hash"]) != state_hash
             ):
-                connection.commit()
                 return None
+            connection.execute("BEGIN IMMEDIATE")
             connection.execute(
                 """
                 UPDATE search_cache
@@ -74,7 +73,8 @@ class SearchCache:
             result["updated_at"] = now
             return result
         except sqlite3.Error as exc:
-            connection.rollback()
+            if connection.in_transaction:
+                connection.rollback()
             raise SearchCacheError(f"读取搜索缓存失败：{exc}") from exc
         finally:
             connection.close()

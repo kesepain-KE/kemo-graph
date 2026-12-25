@@ -1,5 +1,6 @@
 from __future__ import annotations
 from core.common import required_text as _required_text
+from core.common.cache import READ_CACHE, database_revision
 import hashlib
 import json
 import sqlite3
@@ -83,11 +84,20 @@ def compute_graph_revision(connection: sqlite3.Connection) -> str:
             )
     return digest.hexdigest()
 
+def _cached_graph_revision(paths: DatabasePaths, connection: sqlite3.Connection) -> str:
+    return READ_CACHE.get_or_load(
+        ("graph-vis-revision", str(paths.graph_db.resolve())),
+        lambda: database_revision(paths.graph_db),
+        lambda: compute_graph_revision(connection),
+        ttl=60,
+    )
+
+
 def get_visualization_meta(paths: DatabasePaths) -> dict[str, Any]:
     """返回加载可视化分页前所需的 revision、数量和群组摘要。"""
 
     with _graph_snapshot(paths) as connection:
-        revision = compute_graph_revision(connection)
+        revision = _cached_graph_revision(paths, connection)
         counts = connection.execute(
             """
             SELECT (SELECT COUNT(*) FROM nodes) AS node_count,
@@ -115,7 +125,7 @@ def list_visualization_nodes(
 
     page, page_size = _validate_pagination(page, page_size, max_page_size=5000)
     with _graph_snapshot(paths) as connection:
-        revision = compute_graph_revision(connection)
+        revision = _cached_graph_revision(paths, connection)
         _require_revision(expected_revision, revision)
         total = int(connection.execute("SELECT COUNT(*) FROM nodes").fetchone()[0])
         rows = connection.execute(
@@ -146,7 +156,7 @@ def list_visualization_edges(
 
     page, page_size = _validate_pagination(page, page_size, max_page_size=10000)
     with _graph_snapshot(paths) as connection:
-        revision = compute_graph_revision(connection)
+        revision = _cached_graph_revision(paths, connection)
         _require_revision(expected_revision, revision)
         total = int(connection.execute("SELECT COUNT(*) FROM edges").fetchone()[0])
         rows = connection.execute(
@@ -174,7 +184,7 @@ def get_neighborhood(
     edge_limit: int = 10000,
     expected_revision: str | None = None,
 ) -> dict[str, Any]:
-    """按节点 ID 执行确定性 BFS；不调用实体抽取或任何模型。"""
+    """按节点 ID 执行按层索引 BFS；避免整张 edges 表全表扫描。"""
 
     node_id = _required_text(node_id, "node_id")
     depth = _validate_integer(depth, "depth", minimum=1, maximum=10)
@@ -189,44 +199,64 @@ def get_neighborhood(
         raise ValueError("direction 必须是 forward、backward 或 both")
 
     with _graph_snapshot(paths) as connection:
-        revision = compute_graph_revision(connection)
+        revision = _cached_graph_revision(paths, connection)
         _require_revision(expected_revision, revision)
         if connection.execute(
             "SELECT 1 FROM nodes WHERE node_id = ?", (node_id,)
         ).fetchone() is None:
             raise GraphNodeNotFoundError(f"节点不存在：{node_id}")
 
-        edge_rows = connection.execute(
-            """
-            SELECT edge_id, source_node_id, relation, target_node_id,
-                   weight, support_count, created_at
-            FROM edges ORDER BY edge_id
-            """
-        ).fetchall()
-        adjacency = _build_adjacency(edge_rows, direction)
-        depth_by_id, truncated = _bounded_bfs(
-            adjacency,
-            node_id,
-            depth=depth,
-            limit=limit,
-        )
+        depth_by_id: dict[str, int] = {node_id: 0}
+        frontier: list[str] = [node_id]
+        truncated = False
+        for _hop in range(depth):
+            if not frontier or len(depth_by_id) >= limit:
+                break
+            frontier_edges = _query_frontier_edges(connection, frontier, direction)
+            adjacent: dict[str, set[str]] = {}
+            frontier_set = set(frontier)
+            for row in frontier_edges:
+                src = str(row["source_node_id"])
+                dst = str(row["target_node_id"])
+                if direction in {"forward", "both"} and src in frontier_set:
+                    adjacent.setdefault(src, set()).add(dst)
+                if direction in {"backward", "both"} and dst in frontier_set:
+                    adjacent.setdefault(dst, set()).add(src)
+            next_frontier: list[str] = []
+            for current_id in frontier:
+                cur_depth = depth_by_id[current_id]
+                for neighbor in sorted(adjacent.get(current_id, ())):
+                    if neighbor in depth_by_id:
+                        continue
+                    if len(depth_by_id) >= limit:
+                        truncated = True
+                        continue
+                    depth_by_id[neighbor] = cur_depth + 1
+                    next_frontier.append(neighbor)
+            frontier = next_frontier
+
         ordered_ids = sorted(depth_by_id, key=lambda item: (depth_by_id[item], item))
         node_rows = _node_rows_by_ids(connection, ordered_ids)
         nodes = _node_payloads(connection, node_rows, depth_by_id=depth_by_id)
 
         visible = set(depth_by_id)
-        selected_edges: list[dict[str, Any]] = []
-        edges_truncated = False
-        for row in edge_rows:
-            if (
-                row["source_node_id"] not in visible
-                or row["target_node_id"] not in visible
-            ):
-                continue
-            if len(selected_edges) >= edge_limit:
-                edges_truncated = True
-                break
-            selected_edges.append(_edge_payload(row))
+        induced_rows: dict[str, sqlite3.Row] = {}
+        for chunk in _chunks(ordered_ids, _SQLITE_PARAMETER_CHUNK):
+            placeholders = ",".join("?" for _ in chunk)
+            for row in connection.execute(
+                f"""
+                SELECT edge_id, source_node_id, relation, target_node_id,
+                       weight, support_count, created_at
+                FROM edges
+                WHERE source_node_id IN ({placeholders})
+                """,
+                tuple(chunk),
+            ).fetchall():
+                if row["target_node_id"] in visible:
+                    induced_rows[str(row["edge_id"])] = row
+        sorted_induced = [induced_rows[eid] for eid in sorted(induced_rows)]
+        edges_truncated = len(sorted_induced) > edge_limit
+        selected_edges = [_edge_payload(row) for row in sorted_induced[:edge_limit]]
         groups = _groups_for_nodes(connection, nodes)
 
     return {
@@ -402,6 +432,39 @@ def _bounded_bfs(
             depth_by_id[neighbor] = current_depth + 1
             pending.append(neighbor)
     return depth_by_id, truncated
+
+def _query_frontier_edges(
+    connection: sqlite3.Connection,
+    frontier: Sequence[str],
+    direction: GraphDirection,
+) -> list[sqlite3.Row]:
+    rows: list[sqlite3.Row] = []
+    for chunk in _chunks(frontier, _SQLITE_PARAMETER_CHUNK):
+        placeholders = ",".join("?" for _ in chunk)
+        if direction in {"forward", "both"}:
+            rows.extend(
+                connection.execute(
+                    f"""
+                    SELECT edge_id, source_node_id, target_node_id
+                    FROM edges
+                    WHERE source_node_id IN ({placeholders})
+                    """,
+                    tuple(chunk),
+                ).fetchall()
+            )
+        if direction in {"backward", "both"}:
+            rows.extend(
+                connection.execute(
+                    f"""
+                    SELECT edge_id, source_node_id, target_node_id
+                    FROM edges
+                    WHERE target_node_id IN ({placeholders})
+                    """,
+                    tuple(chunk),
+                ).fetchall()
+            )
+    return rows
+
 
 def _node_rows_by_ids(
     connection: sqlite3.Connection,

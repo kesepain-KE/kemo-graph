@@ -7,6 +7,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from collections import OrderedDict
 import yaml
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from core.settings import ConfigLoadError
 from core.settings import load_config
 from core.settings import write_config
 from core.storage import initialize_databases
+from core.storage import schema
 from core.storage import read_graph_meta, read_rag_meta, write_graph_meta, write_rag_meta
 from core.documents import FileMapStore
 
@@ -145,6 +147,25 @@ class ConfigTests(unittest.TestCase):
 
 
 class DatabaseTests(unittest.TestCase):
+    def test_schema_cache_evicts_least_recently_used_identity(self) -> None:
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            schema, "_INITIALIZED_DB_IDS", OrderedDict()
+        ), patch.object(schema, "_SCHEMA_CACHE_MAX_ENTRIES", 2):
+            first, second, third = [Path(directory) / name for name in ("a.db", "b.db", "c.db")]
+            for path in (first, second, third):
+                path.write_bytes(b"test")
+            schema._mark_db_schema_initialized(first)
+            schema._mark_db_schema_initialized(second)
+            self.assertTrue(schema._is_db_schema_initialized(first))
+            schema._mark_db_schema_initialized(third)
+            self.assertFalse(schema._is_db_schema_initialized(second))
+            self.assertTrue(schema._is_db_schema_initialized(first))
+            self.assertTrue(schema._is_db_schema_initialized(third))
+            schema._mark_db_schema_initialized(first)
+            schema._mark_db_schema_initialized(second)
+            self.assertFalse(schema._is_db_schema_initialized(third))
+            self.assertEqual(len(schema._INITIALIZED_DB_IDS), 2)
+
     def test_initialization_creates_all_schemas_and_meta(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
             paths = initialize_databases(temporary_dir, AppConfig())
@@ -242,6 +263,8 @@ class DatabaseTests(unittest.TestCase):
                     "idx_sources_path_hash",
                     "idx_sources_graph_status",
                     "idx_sources_rag_status",
+                    "idx_sources_exists_rel",
+                    "idx_sources_exists_statuses",
                     "idx_sources_source_uri",
                     "idx_sources_source_type",
                     "idx_sources_library_path",
@@ -265,9 +288,11 @@ class DatabaseTests(unittest.TestCase):
             self.assertTrue(
                 {
                     "idx_chunks_source",
+                    "idx_chunks_source_order",
                     "idx_chunk_nodes_chunk",
                     "idx_chunk_nodes_node",
                     "idx_embeddings_chunk",
+                    "idx_embeddings_source",
                     "idx_embeddings_vector_id",
                     "idx_entity_embeddings_node",
                     "idx_community_embeddings_group",

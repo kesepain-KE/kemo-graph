@@ -11,7 +11,7 @@ from core.storage import initialize_databases
 from core.graph.entity import Entity, extract
 from core.documents import QueryPlan, plan_query
 from core.observability import step_status
-from core.graph.matching import _CONTAINS_MATCH_SCORE, _MAX_SUMMARY_FALLBACK_NODES, _SUMMARY_CONTAINS_MATCH_SCORE, _build_paths, _build_relations, _entities_from_query_plan, _entity_keys, _get_neighbors, _indexed_nodes, _matched_node_to_dict, _node_match_score, _validate_depth_and_direction, _validate_query_parameters
+from core.graph.matching import _CONTAINS_MATCH_SCORE, _MAX_SUMMARY_FALLBACK_NODES, _SUMMARY_CONTAINS_MATCH_SCORE, _build_paths, _build_relations, _entities_from_query_plan, _entity_keys, _get_neighbors_batch, _indexed_nodes, _matched_node_to_dict, _node_match_score, _validate_depth_and_direction, _validate_query_parameters
 from core.graph.models import _MatchedNode
 from core.graph.errors import GraphQueryError
 
@@ -292,10 +292,9 @@ class GraphEngine:
         for current_depth in range(1, depth + 1):
             next_frontier: list[str] = []
             next_frontier_ids: set[str] = set()
+            neighbors_by_node = _get_neighbors_batch(connection, frontier, direction)
             for node_id in frontier:
-                for node, edge, edge_direction in _get_neighbors(
-                    connection, node_id, direction
-                ):
+                for node, edge, edge_direction in neighbors_by_node.get(node_id, ()):
                     edges_found.setdefault(edge["edge_id"], edge)
                     if node.node_id in visited:
                         continue

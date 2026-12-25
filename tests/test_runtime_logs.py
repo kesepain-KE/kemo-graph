@@ -247,6 +247,39 @@ def test_readable_console_aligns_chinese_wraps_details_and_redacts_tracebacks(mo
     assert "\t" not in text
 
 
+def test_clean_console_formatter_matches_uvicorn_style():
+    from core.observability.logger import CleanConsoleFormatter
+
+    formatter = CleanConsoleFormatter(secrets=("private-value",), use_color=False)
+    startup = formatter.format(logging.makeLogRecord({
+        "name": "uvicorn.error", "levelno": logging.INFO, "levelname": "INFO",
+        "msg": "Started server process [6920]",
+    }))
+    access = formatter.format(logging.makeLogRecord({
+        "name": "uvicorn.access", "levelno": logging.INFO, "levelname": "INFO",
+        "msg": '%s - "%s %s HTTP/%s" %d',
+        "args": ("127.0.0.1:62756", "GET", "/api/v1/status?token=private-value", "1.1", 200),
+    }))
+    assert startup == "INFO:     Started server process [6920]"
+    assert access == 'INFO:     127.0.0.1:62756 - "GET /api/v1/status?token=[REDACTED] HTTP/1.1" 200 OK'
+    assert "│" not in startup + access
+    assert "─" not in startup + access
+
+    colored = CleanConsoleFormatter(secrets=("private-value",), use_color=True)
+    colored_startup = colored.format(logging.makeLogRecord({
+        "name": "uvicorn.error", "levelno": logging.INFO, "levelname": "INFO",
+        "msg": "Started server process [6920]",
+    }))
+    colored_access = colored.format(logging.makeLogRecord({
+        "name": "uvicorn.access", "levelno": logging.INFO, "levelname": "INFO",
+        "msg": '%s - "%s %s HTTP/%s" %d',
+        "args": ("127.0.0.1:62756", "GET", "/api/v1/status", "1.1", 200),
+    }))
+    assert "\x1b[32mINFO\x1b[0m:" in colored_startup
+    assert "[\x1b[36m6920\x1b[0m]" in colored_startup
+    assert "\x1b[32m200 OK\x1b[0m" in colored_access
+
+
 def test_yaml_console_filter_keeps_failures_and_does_not_filter_persisted_jobs(settings):
     root = Path(__file__).resolve().parents[1]
     script = """

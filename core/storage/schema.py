@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
+import threading
 from core.settings import AppConfig
 from core.settings import load_config
 
@@ -8,6 +10,42 @@ from core.settings import load_config
 from core.storage.paths import DatabasePaths, get_database_paths
 from core.storage.connections import _connect
 from core.storage.meta import default_graph_meta, default_rag_meta, write_graph_meta, write_rag_meta
+
+_SCHEMA_CACHE_LOCK = threading.Lock()
+_SCHEMA_CACHE_MAX_ENTRIES = 128
+_INITIALIZED_DB_IDS: OrderedDict[str, tuple[int, int]] = OrderedDict()
+
+
+def _is_db_schema_initialized(path: Path) -> bool:
+    try:
+        stat = path.stat()
+    except OSError:
+        return False
+    if stat.st_size <= 0:
+        return False
+    key = str(path.resolve())
+    identity = (stat.st_dev, stat.st_ino)
+    with _SCHEMA_CACHE_LOCK:
+        if _INITIALIZED_DB_IDS.get(key) != identity:
+            return False
+        _INITIALIZED_DB_IDS.move_to_end(key)
+        return True
+
+
+def _mark_db_schema_initialized(path: Path) -> None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return
+    if stat.st_size <= 0:
+        return
+    key = str(path.resolve())
+    identity = (stat.st_dev, stat.st_ino)
+    with _SCHEMA_CACHE_LOCK:
+        _INITIALIZED_DB_IDS[key] = identity
+        _INITIALIZED_DB_IDS.move_to_end(key)
+        while len(_INITIALIZED_DB_IDS) > _SCHEMA_CACHE_MAX_ENTRIES:
+            _INITIALIZED_DB_IDS.popitem(last=False)
 
 SOURCES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -39,6 +77,8 @@ CREATE TABLE IF NOT EXISTS sources (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sources_path_hash ON sources(path_hash);
 CREATE INDEX IF NOT EXISTS idx_sources_graph_status ON sources(graph_status);
 CREATE INDEX IF NOT EXISTS idx_sources_rag_status ON sources(rag_status);
+CREATE INDEX IF NOT EXISTS idx_sources_exists_rel ON sources(exists_status, relative_path);
+CREATE INDEX IF NOT EXISTS idx_sources_exists_statuses ON sources(exists_status, graph_status, rag_status);
 CREATE TABLE IF NOT EXISTS source_build_steps (
     source_id TEXT NOT NULL,
     pipeline TEXT NOT NULL,
@@ -257,9 +297,11 @@ CREATE TABLE IF NOT EXISTS community_embeddings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_chunks_source ON chunks(source_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_source_order ON chunks(source_id, chunk_index, chunk_id);
 CREATE INDEX IF NOT EXISTS idx_chunk_nodes_chunk ON chunk_nodes(chunk_id);
 CREATE INDEX IF NOT EXISTS idx_chunk_nodes_node ON chunk_nodes(node_id);
 CREATE INDEX IF NOT EXISTS idx_embeddings_chunk ON embeddings(chunk_id);
+CREATE INDEX IF NOT EXISTS idx_embeddings_source ON embeddings(source_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_embeddings_vector_id ON embeddings(vector_id);
 CREATE INDEX IF NOT EXISTS idx_entity_embeddings_node ON entity_embeddings(node_id);
 CREATE INDEX IF NOT EXISTS idx_community_embeddings_group ON community_embeddings(group_id);
@@ -354,6 +396,14 @@ def _ensure_source_external_columns(path: Path) -> None:
             "CREATE INDEX IF NOT EXISTS idx_sources_source_type "
             "ON sources(source_type)"
         )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sources_exists_rel "
+            "ON sources(exists_status, relative_path)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sources_exists_statuses "
+            "ON sources(exists_status, graph_status, rag_status)"
+        )
         connection.commit()
     except Exception:
         connection.rollback()
@@ -378,6 +428,12 @@ def _ensure_rag_vector_space_column(path: Path) -> None:
                 ADD COLUMN vector_space_id TEXT NOT NULL DEFAULT 'unknown'
                 """
             )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_embeddings_source ON embeddings(source_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_chunks_source_order ON chunks(source_id, chunk_index, chunk_id)"
+        )
         connection.commit()
     except Exception:
         connection.rollback()
@@ -590,6 +646,17 @@ def initialize_databases(
     resolved_data_dir = data_dir or active_settings.resolve_data_dir()
     paths = get_database_paths(resolved_data_dir)
 
+    if (
+        _is_db_schema_initialized(paths.sources_db)
+        and _is_db_schema_initialized(paths.graph_db)
+        and _is_db_schema_initialized(paths.rag_db)
+        and _is_db_schema_initialized(paths.search_cache_db)
+        and paths.graph_meta.exists()
+        and paths.rag_meta.exists()
+        and paths.rerank_cache.exists()
+    ):
+        return paths
+
     paths.graph_dir.mkdir(parents=True, exist_ok=True)
     paths.vector_index_dir.mkdir(parents=True, exist_ok=True)
 
@@ -605,6 +672,10 @@ def initialize_databases(
     _ensure_graph_phase10_columns(paths.graph_db)
     _ensure_graph_entity_embedding_column(paths.graph_db)
 
+    _mark_db_schema_initialized(paths.sources_db)
+    _mark_db_schema_initialized(paths.graph_db)
+    _mark_db_schema_initialized(paths.rag_db)
+
     if not paths.graph_meta.exists():
         write_graph_meta(paths, default_graph_meta())
     if not paths.rag_meta.exists():
@@ -617,8 +688,11 @@ def initialize_databases(
 def initialize_search_cache(paths: DatabasePaths) -> None:
     """只初始化独立搜索缓存，不触碰 Graph/RAG 权威数据。"""
 
+    if _is_db_schema_initialized(paths.search_cache_db):
+        return
     _initialize_sqlite(paths.search_cache_db, SEARCH_CACHE_SCHEMA)
     _ensure_search_cache_columns(paths.search_cache_db)
+    _mark_db_schema_initialized(paths.search_cache_db)
 
 
 def _initialize_sqlite(path: Path, schema: str) -> None:

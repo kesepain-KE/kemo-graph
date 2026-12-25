@@ -74,7 +74,8 @@ def cleanup_orphaned_sources(
                 self._delete_source_data(row["source_id"])
                 removed_paths.append(row["library_path"] or row["relative_path"])
 
-        for mapping in self.file_map.list():
+        mappings = self.file_map.list()
+        for mapping in mappings:
             original = mapping.original_path
             # Source sync writes its URI mapping before registering metadata.
             if "://" in original and not original.startswith("upload://"):
@@ -86,7 +87,7 @@ def cleanup_orphaned_sources(
             removed_paths.append(mapping.markdown_path)
 
         if remove_unmapped:
-            tracked = {_path_key(item.markdown_path) for item in self.file_map.list()}
+            tracked = {_path_key(item.markdown_path) for item in self.file_map.list()} if removed_paths else {_path_key(item.markdown_path) for item in mappings}
             tracked.update(
                 _path_key(row["relative_path"]) for row in rows
                 if row["exists_status"] == "active" and row["source_id"] not in newly_deleted_ids
@@ -121,6 +122,9 @@ def scan_sources(self) -> ScanResult:
             f"{self.settings.max_documents}"
         )
 
+    mappings_by_markdown = {
+        _path_key(item.markdown_path): item for item in self.file_map.list()
+    }
     current_files: dict[str, tuple[Path, str, str, str]] = {}
     for path in markdown_files:
         relative_path = path.relative_to(self.external_dir).as_posix()
@@ -128,7 +132,7 @@ def scan_sources(self) -> ScanResult:
         if path_hash in current_files:
             raise IngestError(f"规范化路径发生冲突：{relative_path}")
         content_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-        mapping = self.file_map.get_by_markdown(relative_path)
+        mapping = mappings_by_markdown.get(_path_key(relative_path))
         original_path = mapping.original_path if mapping else str(path.resolve())
         current_files[path_hash] = (
             path,

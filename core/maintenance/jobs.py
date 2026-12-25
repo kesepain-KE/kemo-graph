@@ -4,12 +4,14 @@ import json
 import queue
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from core.settings import AppConfig
 from core.settings import load_config
 from core.storage import DatabasePaths
+from core.storage.paths import get_database_paths
 from core.storage import connect_sources
 from core.storage import initialize_databases
 from update import ApplicationUpdater
@@ -17,6 +19,9 @@ from update import ApplicationUpdater
 ServiceFactory = Callable[[], Any]
 
 UpdaterFactory = Callable[[], ApplicationUpdater]
+
+_INTERRUPTED_RESULT = {"termination": "interrupted"}
+_INTERRUPTED_JSON = json.dumps(_INTERRUPTED_RESULT, separators=(",", ":"))
 
 SUPPORTED_JOB_KINDS = frozenset(
     {
@@ -106,48 +111,12 @@ class MaintenanceJobManager:
         return self.get(job_id)
 
     def list(
-        self,
-        *,
-        limit: int | None = None,
-        status: str | None = None,
+        self, *, limit: int | None = None, status: str | None = None,
     ) -> list[dict[str, Any]]:
-        selected_limit = limit or self.settings.maintenance_job_history_limit
-        if not 1 <= selected_limit <= 1000:
-            raise ValueError("limit 必须在 1 到 1000 之间")
-        parameters: list[Any] = []
-        where = ""
-        if status is not None:
-            normalized_status = status.strip().casefold()
-            if normalized_status not in {"queued", "running", "completed", "failed"}:
-                raise ValueError("status 必须为 queued、running、completed 或 failed")
-            where = "WHERE status = ?"
-            parameters.append(normalized_status)
-        parameters.append(selected_limit)
-        connection = connect_sources(self.paths)
-        try:
-            rows = connection.execute(
-                f"""
-                SELECT * FROM maintenance_jobs {where}
-                ORDER BY created_at DESC, job_id DESC LIMIT ?
-                """,
-                tuple(parameters),
-            ).fetchall()
-            return [_job_payload(connection, row, include_events=True) for row in rows]
-        finally:
-            connection.close()
+        return read_jobs(self.paths, limit or self.settings.maintenance_job_history_limit, status)
 
     def get(self, job_id: str) -> dict[str, Any]:
-        connection = connect_sources(self.paths)
-        try:
-            row = connection.execute(
-                "SELECT * FROM maintenance_jobs WHERE job_id = ?",
-                (str(job_id),),
-            ).fetchone()
-            if row is None:
-                raise JobNotFoundError(f"维护任务不存在：{job_id}")
-            return _job_payload(connection, row, include_events=True)
-        finally:
-            connection.close()
+        return read_job(self.paths, job_id)
 
     def _worker(self) -> None:
         while not self._stop_event.is_set():
@@ -318,10 +287,11 @@ class MaintenanceJobManager:
                     """
                     UPDATE maintenance_jobs
                     SET status = 'failed', detail = '服务重启，任务已中断',
+                        result_json = ?,
                         error = '服务进程在任务完成前退出', finished_at = ?, updated_at = ?
                     WHERE job_id = ?
                     """,
-                    (now, now, job_id),
+                    (_INTERRUPTED_JSON, now, now, job_id),
                 )
                 _insert_event(connection, job_id, "ERROR", "服务重启，任务已中断")
             connection.execute(
@@ -366,6 +336,71 @@ class MaintenanceJobManager:
         finally:
             connection.close()
 
+def read_jobs(
+    paths: DatabasePaths, limit: int, status: str | None = None,
+) -> list[dict[str, Any]]:
+    if not 1 <= limit <= 1000:
+        raise ValueError("limit 必须在 1 到 1000 之间")
+    parameters: list[Any] = []
+    where = ""
+    if status is not None:
+        normalized_status = status.strip().casefold()
+        if paths.read_only and normalized_status in {"failed", "interrupted"}:
+            # Split stored failures before LIMIT. Invalid or missing JSON is not a restart marker.
+            operator = "=" if normalized_status == "interrupted" else "<>"
+            where = (
+                "WHERE status = 'failed' AND "
+                "CASE WHEN json_valid(result_json) THEN json(result_json) ELSE '' END "
+                f"{operator} ?"
+            )
+            parameters.append(_INTERRUPTED_JSON)
+        elif normalized_status in {"queued", "running", "completed", "failed"}:
+            where = "WHERE status = ?"
+            parameters.append(normalized_status)
+        elif paths.read_only:
+            raise ValueError("status 必须为 queued、running、completed、failed 或 interrupted")
+        else:
+            raise ValueError("status 必须为 queued、running、completed 或 failed")
+    parameters.append(limit)
+    connection = connect_sources(replace(paths, read_only=True))
+    try:
+        rows = connection.execute(
+            f"""
+            SELECT * FROM maintenance_jobs {where}
+            ORDER BY created_at DESC, job_id DESC LIMIT ?
+            """,
+            tuple(parameters),
+        ).fetchall()
+        events_by_job = {} if paths.read_only else _load_events_batch(
+            connection, [str(row["job_id"]) for row in rows]
+        )
+        return [
+            _job_payload(
+                connection,
+                row,
+                view=paths.read_only,
+                events=events_by_job.get(str(row["job_id"]), []),
+            )
+            for row in rows
+        ]
+    finally:
+        connection.close()
+
+
+def read_job(paths: DatabasePaths, job_id: str) -> dict[str, Any]:
+    connection = connect_sources(replace(paths, read_only=True))
+    try:
+        row = connection.execute(
+            "SELECT * FROM maintenance_jobs WHERE job_id = ?",
+            (str(job_id),),
+        ).fetchone()
+        if row is None:
+            raise JobNotFoundError(f"维护任务不存在：{job_id}")
+        return _job_payload(connection, row, view=paths.read_only, events=[] if paths.read_only else None)
+    finally:
+        connection.close()
+
+
 def list_jobs(
     data_dir: Path | str | None = None,
     *,
@@ -373,12 +408,11 @@ def list_jobs(
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
     active = settings or load_config()
-    manager = MaintenanceJobManager(
-        lambda: None,
-        data_dir=data_dir,
-        settings=active,
-    )
-    return manager.list(limit=limit)
+    paths = get_database_paths(data_dir or active.resolve_data_dir())
+    if not paths.sources_db.is_file():
+        return []
+    return read_jobs(paths, limit or active.maintenance_job_history_limit)
+
 
 def get_job(
     job_id: str,
@@ -386,30 +420,66 @@ def get_job(
     *,
     settings: AppConfig | None = None,
 ) -> dict[str, Any]:
-    active = settings or load_config()
-    manager = MaintenanceJobManager(
-        lambda: None,
-        data_dir=data_dir,
-        settings=active,
-    )
-    return manager.get(job_id)
+    root = data_dir or (settings or load_config()).resolve_data_dir()
+    paths = get_database_paths(root)
+    if not paths.sources_db.is_file():
+        raise JobNotFoundError(f"维护任务不存在：{job_id}")
+    return read_job(paths, job_id)
+
+
+def _load_events_batch(
+    connection: Any,
+    job_ids: list[str],
+) -> dict[str, list[dict[str, Any]]]:
+    events_by_job: dict[str, list[dict[str, Any]]] = {job_id: [] for job_id in job_ids}
+    if not job_ids:
+        return events_by_job
+    for start in range(0, len(job_ids), 400):
+        chunk = tuple(job_ids[start : start + 400])
+        placeholders = ",".join("?" for _ in chunk)
+        rows = connection.execute(
+            f"""
+            SELECT job_id, event_id, level, message, created_at
+            FROM maintenance_job_events
+            WHERE job_id IN ({placeholders})
+            ORDER BY created_at, event_id
+            """,
+            chunk,
+        ).fetchall()
+        for event in rows:
+            events_by_job[str(event["job_id"])].append(
+                {
+                    "event_id": str(event["event_id"]),
+                    "level": str(event["level"]),
+                    "message": str(event["message"]),
+                    "created_at": event["created_at"],
+                }
+            )
+    return events_by_job
+
 
 def _job_payload(
     connection: Any,
     row: Any,
     *,
-    include_events: bool,
+    view: bool,
+    events: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     result: Any = None
-    if row["result_json"]:
+    if row["result_json"] and (not view or row["status"] == "failed"):
         try:
             result = json.loads(row["result_json"])
         except json.JSONDecodeError:
             result = row["result_json"]
+    status = str(row["status"])
+    if status == "failed" and result == _INTERRUPTED_RESULT:
+        result = None
+        if view:
+            status = "interrupted"
     payload = {
         "job_id": str(row["job_id"]),
         "kind": str(row["kind"]),
-        "status": str(row["status"]),
+        "status": status,
         "progress": float(row["progress"] or 0.0),
         "detail": str(row["detail"] or ""),
         "result": result,
@@ -419,7 +489,9 @@ def _job_payload(
         "finished_at": row["finished_at"],
         "updated_at": row["updated_at"],
     }
-    if include_events:
+    if events is not None:
+        payload["events"] = events
+    else:
         payload["events"] = [
             {
                 "event_id": str(event["event_id"]),

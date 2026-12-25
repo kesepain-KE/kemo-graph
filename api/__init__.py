@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import AsyncIterator
 
 from fastapi import FastAPI
+from fastapi.middleware.gzip import GZipMiddleware
 
 from core.maintenance.jobs import MaintenanceJobManager
 from core.observability.terminal_logging import capture_terminal_logs
@@ -56,6 +57,7 @@ def create_app(
         version=read_local_version(),
         lifespan=lifespan,
     )
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
     app.state.kemo_context = context
     install_query_progress(app)
     app.state.kemo_job_manager = jobs

@@ -112,7 +112,11 @@ def list_library(owner: Any, directory: str = "", search: str = "") -> dict[str,
     # Browsing originals does not need the Graph/RAG write lock, which may be
     # held for minutes by a model request. SQLite supplies the source snapshot.
     root = original_root(owner)
-    root.mkdir(parents=True, exist_ok=True)
+    if owner.paths.read_only:
+        if not root.exists() and not directory:
+            return {"root": "", "directory": "", "tree": [], "entries": []}
+    else:
+        root.mkdir(parents=True, exist_ok=True)
     folder = resolve_path(owner, directory)
     if not folder.is_dir():
         raise ValueError("所选路径不是目录")
@@ -148,7 +152,7 @@ def list_library(owner: Any, directory: str = "", search: str = "") -> dict[str,
     else:
         entries = [entry(owner, path, indexed) for path in children(folder)]
     return {
-        "root": str(root),
+        "root": "" if owner.paths.read_only else str(root),
         "directory": directory,
         "tree": nodes,
         "entries": entries,

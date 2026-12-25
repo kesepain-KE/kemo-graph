@@ -1,15 +1,15 @@
 version: 1
 disable_existing_loggers: false
 formatters:
-  table:
-    (): core.observability.logger.ConsoleTableFormatter
+  console:
+    (): core.observability.logger.CleanConsoleFormatter
 filters:
   quiet_access:
     (): core.observability.logger.ConsoleAccessFilter
 handlers:
   console:
     class: logging.StreamHandler
-    formatter: table
+    formatter: console
     filters: [quiet_access]
     stream: ext://sys.stderr
 root:

@@ -38,28 +38,38 @@ def prepare_node_search(connection: sqlite3.Connection) -> None:
         connection.executescript(_SCHEMA)
 
 def search_nodes(
-    connection: sqlite3.Connection, query: str, *, limit: int = 20, offset: int = 0,
+    connection: sqlite3.Connection, query: str, *, limit: int = 20, offset: int = 0, literal: bool = False,
 ) -> dict[str, Any]:
     query = query.strip()
-    expression = compile_fulltext(connection, query)
+    expression = query if literal else compile_fulltext(connection, query)
     result: dict[str, Any] = {
-        "query": query, "engine": "sqlite-fts5/simple", "total": 0,
+        "query": query, "engine": "literal" if literal else "sqlite-fts5/simple", "total": 0,
         "limit": limit, "offset": offset, "nodes": [],
     }
     if not expression:
         return result
     connection.execute("BEGIN")
-    selection = (
-        "FROM node_text_fts JOIN nodes n ON n.rowid = node_text_fts.rowid "
-        "WHERE node_text_fts MATCH ?"
-    )
+    if literal:
+        selection = (
+            "FROM nodes n WHERE instr(lower(n.keyword || ' ' || coalesce(n.summary,'') || ' ' || "
+            "coalesce(n.aliases,'') || ' ' || coalesce(n.tags,'')), lower(?)) > 0"
+        )
+        fields = "0 AS rank, substr(n.summary,1,160) AS snippet "
+    else:
+        selection = (
+            "FROM node_text_fts JOIN nodes n ON n.rowid = node_text_fts.rowid "
+            "WHERE node_text_fts MATCH ?"
+        )
+        fields = (
+            "bm25(node_text_fts,4.0,1.0,2.0,1.0) AS rank,"
+            "snippet(node_text_fts,-1,'','','…',28) AS snippet "
+        )
     result["total"] = int(connection.execute(
         "SELECT count(*) " + selection, (expression,),
     ).fetchone()[0])
     rows = connection.execute(
-        "SELECT n.*,bm25(node_text_fts,4.0,1.0,2.0,1.0) AS rank,"
-        "snippet(node_text_fts,-1,'','','…',28) AS snippet "
-        + selection + " ORDER BY rank,n.keyword COLLATE NOCASE,n.node_id LIMIT ? OFFSET ?",
+        "SELECT n.*," + fields + selection
+        + " ORDER BY rank,n.keyword COLLATE NOCASE,n.node_id LIMIT ? OFFSET ?",
         (expression, limit, offset),
     ).fetchall()
     result["nodes"] = [{

@@ -3,6 +3,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -10,7 +11,40 @@ from core.settings import AppConfig
 from core.storage import read_graph_meta
 from core.graph import DraftEntity, DraftRelation, GraphDraft
 from core.ingest import Ingestor
-from core.ingest.graph_build import _sparsify_graph_relations
+from core.documents.errors import IngestError
+from core.ingest.graph_build import _DraftNodeIndex, _match_or_create_draft_node, _sparsify_graph_relations
+from core.storage.schema import GRAPH_SCHEMA
+
+
+class DraftNodeIndexTests(unittest.TestCase):
+    def test_tags_are_validated_only_for_a_unique_match(self) -> None:
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(GRAPH_SCHEMA)
+            db.executemany(
+                "INSERT INTO nodes(node_id, keyword, summary, aliases, tags) VALUES (?, ?, '', ?, ?)",
+                [("bad", "其他", '["同名"]', "not-json"), ("ok", "目标", '["同名","别名"]', '["原标签"]')],
+            )
+            index = _DraftNodeIndex(db)
+
+            def match(keyword: str) -> str:
+                entity = DraftEntity("n", keyword, "摘要", (), ("新标签",), 0.9, "证据")
+                return _match_or_create_draft_node(db, entity, node_index=index)
+
+            self.assertEqual(match("别名"), "ok")
+            self.assertEqual(match("目标"), "ok")
+            self.assertIn("原标签", db.execute("SELECT tags FROM nodes WHERE node_id='ok'").fetchone()[0])
+            self.assertNotIn(match("同名"), {"bad", "ok"})
+            with self.assertRaisesRegex(IngestError, r"nodes\.tags.*node_id=bad"):
+                match("其他")
+
+    def test_invalid_aliases_still_reject_index_creation(self) -> None:
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.row_factory = sqlite3.Row
+            db.executescript(GRAPH_SCHEMA)
+            db.execute("INSERT INTO nodes(node_id,keyword,summary,aliases) VALUES('bad','其他','','broken')")
+            with self.assertRaisesRegex(IngestError, r"nodes\.aliases.*node_id=bad"):
+                _DraftNodeIndex(db)
 
 
 class GraphExtractionGranularityTests(unittest.TestCase):
