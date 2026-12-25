@@ -248,6 +248,62 @@
   methods:
   - POST
   name: post_store_upload
+- path: /api/v1/stores
+  methods:
+  - GET
+  name: stores
+- path: /api/v1/views/{store_id}/library
+  methods:
+  - GET
+  name: get_library
+- path: /api/v1/views/{store_id}/documents
+  methods:
+  - GET
+  name: documents
+- path: /api/v1/views/{store_id}/documents/{source_id}/processed
+  methods:
+  - GET
+  name: processed
+- path: /api/v1/views/{store_id}/status
+  methods:
+  - GET
+  name: status
+- path: /api/v1/views/{store_id}/jobs
+  methods:
+  - GET
+  name: jobs
+- path: /api/v1/views/{store_id}/jobs/{job_id}
+  methods:
+  - GET
+  name: job
+- path: /api/v1/views/{store_id}/graph/visualization/meta
+  methods:
+  - GET
+  name: meta
+- path: /api/v1/views/{store_id}/graph/visualization/nodes
+  methods:
+  - GET
+  name: nodes
+- path: /api/v1/views/{store_id}/graph/visualization/edges
+  methods:
+  - GET
+  name: edges
+- path: /api/v1/views/{store_id}/graph/neighborhood/{node_id}
+  methods:
+  - GET
+  name: neighborhood
+- path: /api/v1/views/{store_id}/nodes/{node_id}
+  methods:
+  - GET
+  name: node
+- path: /api/v1/views/{store_id}/graph/search
+  methods:
+  - GET
+  name: search
+- path: /api/v1/views/{store_id}/evidence
+  methods:
+  - POST
+  name: find_evidence
 - path: /api/v1/stores/library/list
   methods:
   - POST

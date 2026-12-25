@@ -1,0 +1,5 @@
+# 将本文件另存为运行配置旁的 web-stores.yaml。只登记可信的本地库。
+# 在主配置 portable_stores.allowed_roots 中显式授权，ID 取自该根下 kemo-graph-storage/manifest.json。
+stores:
+  - store_id: "11111111-1111-4111-8111-111111111111"
+    store_root: 'E:\Example\Archive'

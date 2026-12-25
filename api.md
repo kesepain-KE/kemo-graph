@@ -1375,6 +1375,28 @@ KEMO_GRAPH_WEB_PORT
 
 ---
 
+## 网页知识库选择与只读视图
+
+仅限本机回环客户端。与下节旧的绝对路径 API 相互独立，**不是**对旧 API 的全局权限限制。不要将本机接口透过不受信任的代理公开。
+
+- 登记：在当前配置文件同目录创建可选的 `web-stores.yaml`（示例见 `config/web-stores.example.yaml`）。只接受 `stores` 列表和每项的 `store_id`（UUID）、`store_root`（库根绝对路径，不是 storage 子目录）。需要 `portable_stores.enabled` 和非空且覆盖目标的 `allowed_roots`；登记只指向可信的已有库。不扫描、不初始化、不迁移。身份、清单、布局、重复登记或默认库目录冲突校验不通过时不开放该项。
+- `GET /api/v1/stores` → `data={stores,warnings}`。条目含 `store_id/display_name/kind/scope/available/read_only`，不返回库根和 owner。未登记时仅有 default。修改登记后刷新网页。页面 URL 缺省为默认库，`?store=<UUID>` 指定只读库；显式值无效必须重选。
+- 以下端点前缀为 `/api/v1/views/{store_id}`，接受字面 `default` 或已登记 UUID，均为只读。成功包络 `data={store_id,result}`。不接受查询参数覆盖库身份，不提供原件链接、预览、下载或写操作。403 非本地，404 库不可用或记录缺失，409 版本变化或处理冲突，422 参数错误，503 存储不可读或未初始化。
+
+| 方法与后缀 | result / 参数 |
+|---|---|
+| GET `/library` | `view=originals`（默认，仅枚举）或 `processed`（按 active 来源相对路径生成目录，保留 _managed）；`directory`、`search` 为库内目录和路径字面搜索。返回 tree、entries、directory、view、空 root。 |
+| GET `/documents`、`/documents/{source_id}/processed` | 文档分页、状态筛选、`include_summary=true` 和只读处理稿正文。目录筛选按处理稿路径，不返回原件绝对路径。 |
+| GET `/status` | 状态汇总。文档 pending 是待处理，processing 仅为记录状态，不代表后台任务正在运行。 |
+| GET `/jobs`、`/jobs/{job_id}` | 最近任务与单项。列表可选 `status`（queued、running、completed、failed、interrupted 五选一），不传则返回全部状态；先筛选再应用 limit（默认 30，1–1000）。非法状态返回 422。视图使用安全摘要，result 为 null、events 为空。客户端超时后按已有 ID 核实，无 ID 先查记录，不自动重提。 |
+| GET `/graph/visualization/meta`、`/graph/visualization/nodes`、`/graph/visualization/edges` | 获取版本，再用 page、page_size、expected_revision 分页读取。 |
+| GET `/graph/neighborhood/{node_id}`、`/nodes/{node_id}`、`/graph/search` | 邻域、详情和节点字面查询（query、limit、offset；engine 为 literal，不创建 FTS）。 |
+| POST `/evidence` | JSON 示例：`{"query":"SO101","mode":"literal","since":"2026-01-01T00:00:00+08:00","include_unknown":false,"limit":10}`。仅检索本地已有切片，不调用模型，不生成向量。 |
+
+例如 `GET /api/v1/views/default/jobs?status=interrupted&limit=10` 只返回服务重启分支明确标记为中断的失败记录；视图的 `status=failed` 排除这些记录。旧的 `/api/v1/jobs` 和 `/api/v1/stores/jobs/*` 仍按四态返回，已中断任务为 `failed`、`result=null`。
+
+证据查询只接受非空白 query（1–128 字符）、mode（仅 literal）、可选带时区 ISO 时间 since（含）和 until（不含）、include_unknown（默认 true）、limit（默认 10，1–50）。优先使用 source_updated_at，其次 origin_modified_at；无可解析的带时区时间则为 unknown/null。仅匹配活动来源，排除已知 rag_hash 与 content_hash 不同的记录。按来源筛选、去重后取限量，返回 `{items:[{source_id,relative_path,chunk_id,text,time_basis,source_time}],has_more}`。这是字面匹配，不是时效或相关度排名；来源时间不代表事实有效期。
+
 ## 11. 绝对路径分布式 Store API
 
 面向 kemo-agent 和组织级全局扩展，服务可在任意绝对知识位置建立独立数据库与索引。调用方传入知识位置 `store_root`，系统固定使用：
