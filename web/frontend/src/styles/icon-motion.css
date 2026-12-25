@@ -1,0 +1,247 @@
+/* ============================================================================
+   icon-motion · 子路径双层矢量图标动效（完整移植自 kemo-agent & kemo-adapter-api）
+   ========================================================================= */
+
+.ki-icon {
+  flex: none;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+:where(.ki-icon) .ki-fill {
+  fill: currentColor;
+  fill-opacity: var(--icon-depth, 0.14);
+  stroke: none;
+}
+
+:where(.ki-icon [class]) {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.ki-spin-arc,
+.ki-refresh-ring {
+  transform-box: view-box;
+  transform-origin: center;
+}
+
+/* 主题切换双轨太阳/月亮 */
+.theme-orbit {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 15px;
+  height: 15px;
+}
+
+.theme-orbit > span {
+  display: grid;
+  place-items: center;
+  grid-area: 1 / 1;
+}
+
+.theme-orbit > span:first-child {
+  opacity: 0;
+  transform: rotate(-90deg) scale(0.4);
+}
+[data-theme="dark"] .theme-orbit > span:first-child {
+  opacity: 1;
+  transform: none;
+}
+[data-theme="dark"] .theme-orbit > span:last-child {
+  opacity: 0;
+  transform: rotate(90deg) scale(0.4);
+}
+
+@keyframes kemo-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes ki-matrix-wave {
+  40% { opacity: 0.25; transform: scale(0.52); }
+}
+@keyframes ki-stroke-draw {
+  0% { stroke-dasharray: 1; stroke-dashoffset: 1; opacity: 0.3; }
+  100% { stroke-dasharray: 1; stroke-dashoffset: 0; opacity: 1; }
+}
+@keyframes ki-ekg-draw {
+  0% { stroke-dasharray: 1; stroke-dashoffset: 1; }
+  100% { stroke-dasharray: 1; stroke-dashoffset: 0; }
+}
+@keyframes ki-gear-turn {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(90deg); }
+}
+@keyframes ki-refresh-once {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+@keyframes ki-search-tilt {
+  0%, 100% { transform: rotate(0deg) scale(1); }
+  40% { transform: rotate(-10deg) scale(1.06); }
+  75% { transform: rotate(4deg) scale(1.02); }
+}
+@keyframes ki-hand-rewind {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(-360deg); }
+}
+@keyframes ki-line-grow {
+  0% { transform: scaleX(0.35); opacity: 0.4; }
+  100% { transform: scaleX(1); opacity: 1; }
+}
+@keyframes ki-fold-nudge {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.12); }
+}
+@keyframes ki-arrow-lift {
+  0% { transform: translateY(0); }
+  45% { transform: translateY(-2.2px); }
+  100% { transform: translateY(0); }
+}
+@keyframes ki-pop-kf {
+  0% { transform: scale(0.75); }
+  65% { transform: scale(1.15); }
+  100% { transform: scale(1); }
+}
+@keyframes ki-panel-slide {
+  0%, 100% { transform: translateX(0); }
+  50% { transform: translateX(-1.6px); }
+}
+@keyframes ki-sun-spin {
+  0% { transform: rotate(0deg) scale(1); }
+  50% { transform: rotate(25deg) scale(1.08); }
+  100% { transform: rotate(45deg) scale(1); }
+}
+@keyframes ki-moon-rock {
+  0%, 100% { transform: rotate(0deg); }
+  35% { transform: rotate(-14deg); }
+  70% { transform: rotate(6deg); }
+}
+@keyframes ki-type-widen {
+  0%, 100% { transform: scaleX(1); }
+  45% { transform: scaleX(1.12); }
+}
+@keyframes ki-copy-slide {
+  0%, 100% { transform: translate(0, 0); }
+  50% { transform: translate(-1.3px, -1.3px); }
+}
+@keyframes ki-check-pop {
+  0% { stroke-dasharray: 1; stroke-dashoffset: 1; transform: scale(0.8); }
+  70% { stroke-dasharray: 1; stroke-dashoffset: 0; transform: scale(1.08); }
+  100% { stroke-dasharray: 1; stroke-dashoffset: 0; transform: scale(1); }
+}
+@keyframes ki-lid-open {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  45% { transform: translateY(-2px) rotate(-14deg); }
+}
+@keyframes ki-dl-glide {
+  0%, 100% { transform: translateY(0); }
+  45% { transform: translateY(2.2px); }
+}
+@keyframes ki-ul-glide {
+  0%, 100% { transform: translateY(0); }
+  45% { transform: translateY(-2.2px); }
+}
+@keyframes ki-press {
+  0%, 100% { transform: scale(1); }
+  45% { transform: scale(0.92) translateY(1px); }
+}
+
+.nav-link.is-active .ki-icon .ki-fill,
+button[aria-expanded="true"] .ki-icon .ki-fill {
+  fill-opacity: var(--icon-depth-hover, 0.24);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ki-icon .ki-fill {
+    transition: fill-opacity var(--dur, 180ms) var(--ease-out);
+  }
+  .theme-orbit > span {
+    transition: transform 360ms var(--ease-pop), opacity 210ms ease;
+  }
+  .theme-orbit:hover {
+    animation: ki-moon-rock 460ms var(--ease-out);
+  }
+
+  /* 9 点矩阵波纹（界面密度图标，对齐 kemo-agent ScaleControl） */
+  .ki-anim-matrix rect { transform-box: fill-box; transform-origin: center; }
+  .ki-anim-matrix rect:is(:nth-child(2), :nth-child(4)) { --lag: 55ms; }
+  .ki-anim-matrix rect:is(:nth-child(3), :nth-child(5), :nth-child(7)) { --lag: 110ms; }
+  .ki-anim-matrix rect:is(:nth-child(6), :nth-child(8)) { --lag: 165ms; }
+  .ki-anim-matrix rect:last-child { --lag: 220ms; }
+  :is(label, [data-matrix-host]):is(:hover, :focus-within) .ki-anim-matrix rect {
+    animation: ki-matrix-wave 460ms var(--ease-out) var(--lag, 0ms);
+  }
+
+  /* 持续加载态旋转（刷新中 + 统一 Spinner） */
+  .ki-spin-arc {
+    animation: kemo-spin var(--dur-icon-spin, 850ms) steps(10) infinite;
+  }
+  button[aria-busy="true"] > .ki-anim-refresh .ki-refresh-ring,
+  button[aria-busy="true"] > span > .ki-anim-refresh .ki-refresh-ring {
+    animation: kemo-spin var(--dur-icon-spin, 850ms) linear infinite;
+  }
+
+  /* Toast 勾选描边自绘 */
+  .toast.is-success .ki-check-stroke,
+  .ki-on-show.ki-anim-check .ki-check-stroke {
+    animation: ki-check-pop var(--dur-pop, 240ms) var(--ease-pop) both;
+  }
+
+  :is(button:enabled, a[href], summary):not(.is-active):not([aria-expanded="true"]):is(:hover, :focus-visible) > .ki-icon,
+  :is(button:enabled, a[href], summary):not(.is-active):not([aria-expanded="true"]):is(:hover, :focus-visible) > span > .ki-icon {
+    color: var(--text-primary);
+  }
+  :is(button[aria-expanded="true"], .nav-link.is-active):hover .ki-icon {
+    color: inherit;
+  }
+}
+
+/* 悬停 / 键盘聚焦 / 点击重播触发的子路径微动效（点击态即使接口 10ms 返回也会播完一圈） */
+:where(
+  :is(button:enabled, a[href], summary):is(:hover, :focus-visible) > .ki-icon,
+  :is(button:enabled, a[href], summary):is(:hover, :focus-visible) > span > .ki-icon,
+  button[data-icon-playing] > .ki-icon,
+  button[data-icon-playing] > span > .ki-icon,
+  a[href][data-icon-playing] > .ki-icon,
+  a[href][data-icon-playing] > span > .ki-icon,
+  .ki-on-show
+) {
+  .ki-fill { fill-opacity: var(--icon-depth-hover, 0.24); }
+
+  @media (prefers-reduced-motion: no-preference) {
+    &.ki-anim-refresh .ki-refresh-ring { animation: ki-refresh-once 560ms var(--ease-out) both; }
+    &.ki-anim-gear .ki-gear { animation: ki-gear-turn 540ms var(--ease-out) both; }
+    &.ki-anim-ekg .ki-ekg-path { animation: ki-ekg-draw 560ms var(--ease-out) both; }
+    &.ki-anim-search .ki-search-lens { animation: ki-search-tilt 480ms var(--ease-out) both; }
+    &.ki-anim-draw .ki-draw { animation: ki-stroke-draw 380ms var(--ease-out) both; }
+    &.ki-anim-draw .ki-draw-2 { animation: ki-stroke-draw 380ms var(--ease-out) 130ms both; }
+    &.ki-anim-lines .ki-file-fold { transform-origin: bottom left; animation: ki-fold-nudge 380ms var(--ease-pop) both; }
+    &.ki-anim-lines .ki-line-1 { transform-origin: left center; animation: ki-line-grow 360ms var(--ease-out) 0ms both; }
+    &.ki-anim-lines .ki-line-2 { transform-origin: left center; animation: ki-line-grow 360ms var(--ease-out) 100ms both; }
+    &.ki-anim-route .ki-route-path { animation: ki-stroke-draw 520ms var(--ease-out) both; }
+    &.ki-anim-route .ki-wf-a { animation: ki-pop-kf 360ms var(--ease-pop) both; }
+    &.ki-anim-route .ki-wf-b { animation: ki-pop-kf 360ms var(--ease-pop) 110ms both; }
+    &.ki-anim-info .ki-info-ring { animation: ki-fold-nudge 420ms var(--ease-pop) both; }
+    &.ki-anim-info .ki-info-dot { animation: ki-arrow-lift 360ms var(--ease-pop) 60ms both; }
+    &.ki-anim-panel :is(.ki-panel-bar, .ki-panel-divider) { animation: ki-panel-slide 420ms var(--ease-out) both; }
+    &.ki-anim-sun .ki-sun-rays { animation: ki-sun-spin 520ms var(--ease-out) both; }
+    &.ki-anim-moon .ki-moon-body { animation: ki-moon-rock 520ms var(--ease-out) both; }
+    &.ki-anim-type .ki-type-bar { animation: ki-type-widen 400ms var(--ease-pop) both; }
+    &.ki-anim-rewind .ki-clock-hand { transform-origin: 12.5px 12px; transform-box: view-box; animation: ki-hand-rewind 540ms var(--ease-out) both; }
+    &.ki-anim-copy .ki-copy-front { animation: ki-copy-slide 400ms var(--ease-out) both; }
+    &.ki-anim-check .ki-check-stroke { animation: ki-check-pop var(--dur-pop, 240ms) var(--ease-pop) both; }
+    &.ki-anim-save .ki-save-body { animation: ki-press 380ms var(--ease-pop) both; }
+    &.ki-anim-trash .ki-trash-lid { transform-origin: left bottom; animation: ki-lid-open 460ms var(--ease-pop) both; }
+    &.ki-anim-download .ki-dl-arrow { animation: ki-dl-glide 420ms var(--ease-pop) both; }
+    &.ki-anim-upload .ki-ul-arrow { animation: ki-ul-glide 420ms var(--ease-pop) both; }
+  }
+}
+
+/* 正在请求中时，持续旋转优先于 hover 单圈旋转 */
+@media (prefers-reduced-motion: no-preference) {
+  button[aria-busy="true"] > .ki-anim-refresh .ki-refresh-ring,
+  button[aria-busy="true"] > span > .ki-anim-refresh .ki-refresh-ring {
+    animation: kemo-spin var(--dur-icon-spin, 850ms) linear infinite;
+  }
+}

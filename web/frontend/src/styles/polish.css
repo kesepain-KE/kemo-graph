@@ -1,0 +1,329 @@
+/* ============================================================================
+   polish · 悬浮玻璃、弹层进退场、纯色顶栏 Popover、抽屉与右下角 Toast
+   ========================================================================= */
+
+:root {
+  --polish-float-surface: color-mix(in srgb, var(--bg-raised) 94%, transparent);
+}
+
+.themed-select__menu,
+.themed-date__panel,
+.model-picker__menu,
+.runtime-task-popover,
+.library-context-menu,
+.library-breadcrumb-more > div {
+  background: var(--polish-float-surface);
+  border-color: color-mix(in srgb, var(--border-strong) 64%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  backdrop-filter: blur(20px) saturate(150%);
+  box-shadow:
+    var(--shadow-xl),
+    inset 0 1px 0 color-mix(in srgb, var(--bg-surface) 72%, transparent);
+}
+
+.topbar-divider {
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: var(--border);
+  flex: none;
+}
+
+.nav-links { overflow-x: hidden; }
+.settings-nav__list,
+.status-nav__list { overflow-x: hidden; }
+
+@supports selector(::-webkit-scrollbar) {
+  .themed-select__menu::-webkit-scrollbar-track:vertical,
+  .themed-date__panel::-webkit-scrollbar-track:vertical,
+  .model-picker__menu::-webkit-scrollbar-track:vertical,
+  .library-context-menu::-webkit-scrollbar-track:vertical {
+    margin: 12px 0;
+  }
+}
+
+/* 设置页：外观与主题卡片网格 */
+.settings-theme-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+.settings-theme-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  background: var(--bg-inset);
+  color: var(--text-primary);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.settings-theme-card:hover { border-color: var(--border-strong); background: var(--bg-hover); }
+.settings-theme-card:active { transform: scale(0.985); }
+.settings-theme-card.is-active {
+  border-color: var(--accent);
+  background: var(--bg-surface);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.settings-theme-preview {
+  display: grid;
+  grid-template-columns: 28% 1fr;
+  grid-template-rows: 16px 1fr;
+  gap: 6px;
+  height: 68px;
+  padding: 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid rgba(120, 125, 138, 0.22);
+}
+.settings-theme-preview > span { border-radius: 4px; }
+.settings-theme-preview > span:nth-child(1) { grid-row: 1 / -1; }
+.settings-theme-preview.is-light { background: linear-gradient(155deg, #eef0f9, #f6f8f6 85%); border-color: rgba(0, 0, 0, 0.12); }
+.settings-theme-preview.is-light > span:nth-child(1) { background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.08); }
+.settings-theme-preview.is-light > span:nth-child(2) { background: #ffffff; border: 1px solid rgba(0, 0, 0, 0.1); }
+.settings-theme-preview.is-light > span:nth-child(3) { background: #f0f2f9; border: 1px solid rgba(0, 0, 0, 0.08); }
+.settings-theme-preview.is-dark { background: linear-gradient(155deg, #191816, #201e1b 85%); border-color: rgba(255, 255, 255, 0.14); }
+.settings-theme-preview.is-dark > span:nth-child(1) { background: #141312; border: 1px solid rgba(255, 255, 255, 0.08); }
+.settings-theme-preview.is-dark > span:nth-child(2) { background: #201f1d; border: 1px solid rgba(255, 255, 255, 0.1); }
+.settings-theme-preview.is-dark > span:nth-child(3) { background: #262523; border: 1px solid rgba(255, 255, 255, 0.12); }
+.settings-theme-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.settings-theme-meta > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+}
+.settings-theme-meta small {
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+/* 顶部缩放弹层内嵌分段滑块与文字标签，采用纯实底避免底层元素透字糊底 */
+.topbar-popover-anchor { position: relative; flex: none; }
+.topbar-popover {
+  position: absolute;
+  right: 0;
+  top: calc(100% + 10px);
+  width: 280px;
+  max-width: calc(100vw - 24px);
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-xl);
+  z-index: 90;
+}
+.topbar-popover :is(button, input):focus-visible { outline-offset: 2px; }
+
+[data-theme="dark"] :is(.themed-select__menu, .themed-date__panel, .model-picker__menu, .runtime-task-popover, .library-context-menu, .topbar-popover) {
+  border-color: color-mix(in srgb, var(--border) 92%, transparent);
+  box-shadow:
+    0 24px 64px rgba(0, 0, 0, 0.72),
+    0 4px 12px rgba(0, 0, 0, 0.48),
+    inset 0 1px 0 rgba(255, 255, 255, 0.05);
+}
+
+[data-theme="dark"] :is(.card, .settings-section, .settings-cache-zone, .settings-nav, .settings-content, .status-metric, .build-queue, .build-preview, .build-overview__pipelines, .library-pane, .search-workbench, .runtime-log-panel, .about-card) {
+  box-shadow: var(--shadow-sm), inset 0 1px 0 rgba(255, 255, 255, 0.035);
+}
+
+[data-theme="dark"] :is(.markdown-preview pre, .search-result-markdown pre, .about-license-text pre) {
+  background: var(--code-bg);
+  border-color: var(--code-border);
+  color: var(--code-text);
+}
+[data-theme="dark"] .markdown-preview .hljs-quote { color: var(--syn-cmt); }
+[data-theme="dark"] .markdown-preview .hljs-literal { color: var(--syn-num); }
+[data-theme="dark"] .markdown-preview .hljs-attr { color: var(--syn-key); }
+[data-theme="dark"] .markdown-preview .hljs-symbol { color: var(--syn-str); }
+[data-theme="dark"] .markdown-preview .hljs-section { color: var(--syn-fn); }
+
+/* 顶栏圆形按钮与激活态 */
+.icon-btn {
+  width: 32px;
+  height: 32px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  color: var(--text-tertiary);
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), transform var(--dur-fast) var(--ease);
+}
+.icon-btn.round { border-radius: var(--r-full); }
+.icon-btn:hover:not(:disabled):not([aria-expanded="true"]) {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+.icon-btn[aria-expanded="true"],
+.icon-btn.round[aria-expanded="true"] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+}
+.icon-btn:active:not(:disabled) { transform: scale(0.94); }
+
+/* 弹层统一物理进退场（配合 useTransitionPresence） */
+[data-popover] { animation: none; }
+[data-popover][inert] { pointer-events: none; }
+@media (prefers-reduced-motion: no-preference) {
+  [data-popover] {
+    --popover-offset: -6px;
+    transform-origin: top center;
+    transition: opacity var(--dur-pop) var(--ease-out), transform var(--dur-pop) var(--ease-out);
+  }
+  [data-popover^="bottom"] { --popover-offset: 6px; transform-origin: bottom center; }
+  [data-popover="top-left"] { transform-origin: top left; }
+  [data-popover="top-right"] { transform-origin: top right; }
+  [data-popover="bottom-left"] { transform-origin: bottom left; }
+  [data-popover="bottom-right"] { transform-origin: bottom right; }
+  [data-popover][inert] {
+    opacity: 0;
+    transform: translateY(var(--popover-offset)) scale(0.95);
+    transition-duration: 150ms;
+    transition-timing-function: var(--ease);
+  }
+  @starting-style {
+    [data-popover] {
+      opacity: 0;
+      transform: translateY(var(--popover-offset)) scale(0.95);
+    }
+  }
+}
+
+/* 搜索历史右侧抽屉平滑进退场 */
+.search-history-drawer[inert] { pointer-events: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .search-history-drawer__backdrop {
+    animation: none;
+    transition: opacity 200ms var(--ease-out);
+  }
+  .search-history-drawer[inert] .search-history-drawer__backdrop {
+    opacity: 0;
+    transition: opacity 160ms var(--ease);
+  }
+  .search-history-drawer__panel.search-history {
+    animation: none;
+    transition: opacity 220ms var(--ease-out), transform 260ms var(--ease-out);
+  }
+  .search-history-drawer[inert] .search-history-drawer__panel.search-history {
+    opacity: 0;
+    transform: translateX(calc(100% + 28px));
+    transition: opacity 160ms var(--ease), transform 200ms var(--ease);
+  }
+  @starting-style {
+    .search-history-drawer__backdrop { opacity: 0; }
+    .search-history-drawer__panel.search-history { opacity: 0; transform: translateX(calc(100% + 28px)); }
+  }
+}
+
+/* 下拉选中对勾弹簧描边 */
+.select-check {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  stroke: var(--accent);
+  stroke-width: 2.4;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  fill: none;
+  opacity: 0;
+  transform: scale(0.25) rotate(-28deg);
+  transition: opacity 140ms var(--ease), transform 340ms var(--ease-pop);
+}
+.is-selected .select-check {
+  opacity: 1;
+  transform: none;
+}
+
+/* 右下角 Toast 堆叠 & 5 连击彩蛋 */
+.toast-stack {
+  position: fixed;
+  right: 22px;
+  bottom: 22px;
+  z-index: 1600;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: flex-end;
+  pointer-events: none;
+}
+.toast {
+  pointer-events: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(400px, 88vw);
+  padding: 10px 14px;
+  background: color-mix(in srgb, var(--bg-raised) 95%, transparent);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
+  color: var(--text-primary);
+  border: 1px solid var(--border);
+  border-radius: var(--r-md);
+  font-size: 13px;
+  box-shadow: var(--shadow-lg), inset 0 1px 0 color-mix(in srgb, var(--bg-surface) 70%, transparent);
+  animation: kemo-toast-in 220ms var(--ease-out);
+  transition: opacity 200ms var(--ease), transform 200ms var(--ease);
+}
+[data-theme="dark"] .toast {
+  box-shadow: var(--shadow-lg), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.toast[data-slot="refresh-egg"] {
+  color: var(--accent-text);
+  border-color: var(--accent-soft-strong);
+}
+.toast.is-leaving { opacity: 0; transform: translateY(6px); }
+.toast.is-success svg { color: var(--success); flex: none; }
+.toast.is-error { border-color: color-mix(in srgb, var(--danger) 40%, var(--border)); }
+.toast.is-error svg { color: var(--danger); flex: none; }
+.toast.is-info svg { color: var(--info); flex: none; }
+@keyframes kemo-toast-in {
+  from { opacity: 0; transform: translateY(10px) scale(0.96); }
+}
+
+/* 在线服务呼吸点 */
+@media (prefers-reduced-motion: no-preference) {
+  .service-pill.is-online > span {
+    animation: kemo-breathe 2.8s ease-in-out infinite;
+  }
+}
+@keyframes kemo-breathe {
+  0%, 100% { opacity: 0.65; transform: scale(0.9); }
+  50% { opacity: 1; transform: scale(1.1); }
+}
+
+/* View Transitions 圆形主题切换揭示 */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-theme-reveal]::view-transition-old(root),
+  :root[data-theme-reveal]::view-transition-new(root) {
+    animation: none;
+    mix-blend-mode: normal;
+  }
+  :root[data-theme-reveal]::view-transition-new(root) {
+    animation: kemo-theme-reveal 480ms cubic-bezier(.32, 0, .18, 1) both;
+  }
+}
+@keyframes kemo-theme-reveal {
+  from { clip-path: circle(0 at var(--theme-origin)); }
+  to { clip-path: circle(var(--theme-radius) at var(--theme-edge)); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.001ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}

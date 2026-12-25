@@ -6,12 +6,13 @@ import {
   Gauge,
   Network,
   Palette,
-  RefreshCw,
   Search,
   SlidersHorizontal,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+
+import { RefreshButton } from "../../components/RefreshButton";
 
 import type { GraphVisualizationNode } from "../../types/api";
 import type { GraphCatalog } from "./data/GraphDataLoader";
@@ -119,15 +120,13 @@ export function GraphControlPanel({
             </div>
             {onRequestClose ? (
               <>
-                <button
+                <RefreshButton
                   className="graph-control-bubble__close"
-                  type="button"
+                  iconSize={17}
                   onClick={onReheat}
                   aria-label="重新加热图谱布局"
                   title="重新加热图谱布局"
-                >
-                  <RefreshCw size={17} />
-                </button>
+                />
                 <button
                   className="graph-control-bubble__close"
                   type="button"
@@ -373,7 +372,7 @@ export function GraphControlPanel({
           resetKey={fullscreen}
         >
           <div className="graph-layout-actions">
-            <button type="button" onClick={onReheat}><RefreshCw size={14} />重新加热</button>
+            <RefreshButton iconSize={14} onClick={onReheat}>重新加热</RefreshButton>
           </div>
           <RangeControl label="图谱向心力" value={preferences.force.centerStrength} min={0} max={2} step={0.02} onChange={(centerStrength) => setForce({ centerStrength })} />
           <RangeControl label="节点排斥力" value={preferences.force.repulsionStrength} min={0} max={40} step={0.5} onChange={(repulsionStrength) => setForce({ repulsionStrength })} />

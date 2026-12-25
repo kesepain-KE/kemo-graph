@@ -90,6 +90,7 @@ function createProgressId(): string | undefined {
 export function SearchSessionProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<SearchSessionState>(initialState);
   const requestSequence = useRef(0);
+  useEffect(() => () => { requestSequence.current++; }, []);
 
   useEffect(() => {
     const id = state.progress?.progressId;

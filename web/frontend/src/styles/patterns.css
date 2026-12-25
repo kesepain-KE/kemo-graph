@@ -1,0 +1,388 @@
+/* ============================================================================
+   patterns · SelectionPill 流体指示器、Rail Dock 缩放、双轴渐进式加载与交互强化
+   ========================================================================= */
+
+/* 1. 共享高亮胶囊 SelectionPill（严格分层：divider(0) < pill(1) < item(2)） */
+.pill-host { position: relative; isolation: isolate; }
+.selection-pill {
+  position: absolute;
+  pointer-events: none;
+  z-index: 1;
+  border-radius: var(--r-sm);
+  background: var(--sidebar-active);
+  box-shadow: inset 0 0 0 1px var(--border-subtle), inset 0 1px 0 rgba(255, 255, 255, 0.2);
+  transition: background-color var(--dur) var(--ease);
+}
+[data-theme="dark"] .selection-pill {
+  box-shadow: inset 0 0 0 1px var(--border-subtle), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+
+.pill-host > :not(.selection-pill):not(.nav-divider) {
+  position: relative;
+  z-index: 2;
+}
+.nav-links.pill-host .nav-divider { z-index: 0; }
+.nav-links.pill-host .selection-pill { z-index: 1; }
+.nav-links.pill-host .nav-link { position: relative; z-index: 2; }
+
+/* 折叠侧栏：高对比圆形实心胶囊（避免悬停文字变黑 / 矩形残影） */
+.app-shell.is-sidebar-collapsed .nav-links.pill-host .selection-pill {
+  background: var(--accent);
+  border-radius: var(--r-full);
+}
+.app-shell.is-sidebar-collapsed .nav-links.pill-host .nav-link.is-active,
+.app-shell.is-sidebar-collapsed .nav-links.pill-host .nav-link.is-active:is(:hover, :focus-visible) {
+  background: transparent;
+  box-shadow: none;
+  color: var(--accent-contrast);
+}
+.app-shell.is-sidebar-collapsed .nav-links.pill-host .nav-link.is-active > .ki-icon {
+  color: inherit;
+}
+.app-shell.is-sidebar-collapsed .nav-links.pill-host .nav-link:not(.is-active):hover {
+  background: var(--sidebar-hover);
+  border-radius: var(--r-full);
+}
+.app-shell.is-sidebar-collapsed .nav-link:focus-visible {
+  outline-offset: 2px;
+  border-radius: var(--r-full);
+}
+
+/* 分段选择器 & 检索模式/结果切换：白底卡片浮起 */
+.search-mode-switch.pill-host .selection-pill,
+.search-result-tabs.pill-host .selection-pill,
+.search-result-view-switch.pill-host .selection-pill {
+  background: var(--bg-surface);
+  border-radius: var(--r-xs);
+  box-shadow: var(--shadow-xs), inset 0 0 0 1px var(--border-subtle);
+}
+
+/* 侧边分组导航（设置 / 状态 / 关于） */
+.status-nav__list.pill-host .selection-pill,
+.settings-nav__list.pill-host .selection-pill {
+  background: var(--surface-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+/* 下划线标签栏（运行时日志 / 构建预览 / 文档预览）：严格使用透明底 + 2px 底部线 */
+:is(.runtime-log-tabs, .build-preview__tabs, .library-preview-tabs).pill-host .selection-pill {
+  background: transparent;
+  border-radius: 0;
+  box-shadow: inset 0 -2px 0 var(--text);
+}
+:is(.runtime-log-tabs, .build-preview__tabs, .library-preview-tabs).pill-host button[aria-selected="true"],
+:is(.runtime-log-tabs, .build-preview__tabs, .library-preview-tabs).pill-host button[aria-pressed="true"] {
+  border-bottom-color: transparent;
+}
+
+/* 日历网格选中胶囊（对齐 kemo-agent HistoryCalendar） */
+.themed-date__grid.pill-host .selection-pill {
+  background: var(--accent);
+  border-radius: var(--radius-sm);
+  box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.22), 0 2px 5px color-mix(in srgb, var(--accent) 22%, transparent);
+}
+.themed-date__grid.pill-host .themed-date__day.is-selected,
+.themed-date__grid.pill-host .themed-date__day.is-selected:hover {
+  background: transparent;
+  border-color: transparent;
+  color: var(--accent-contrast);
+  box-shadow: none;
+}
+
+/* 被 SelectionPill 托管的选中项背景透明化 */
+.pill-host .nav-link.is-active,
+.pill-host.search-mode-switch button.is-active,
+.pill-host.search-result-tabs .search-result-tab.is-active,
+.pill-host.search-result-view-switch button.is-active,
+.pill-host.status-nav__list .status-nav__item[aria-selected="true"],
+.pill-host.settings-nav__list .settings-nav__item.is-active {
+  background: transparent;
+  box-shadow: none;
+  border-color: transparent;
+}
+
+/* 2. 侧栏折叠态 Dock 邻域放大 + 悬浮胶囊提示 */
+.rail-hint {
+  position: fixed;
+  z-index: 1400;
+  pointer-events: none;
+  translate: 0 -50%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(240px, 62vw);
+  background: var(--bg-raised);
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 550;
+  padding: 6px 12px;
+  box-shadow: var(--shadow-md);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--r-full);
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .rail-hint { transform-origin: left center; animation: rail-show 170ms var(--ease-out) 45ms backwards; }
+  .app-shell.is-sidebar-collapsed .nav-link > .ki-icon {
+    transition: scale 220ms var(--ease-pop), color 150ms var(--ease);
+  }
+  .app-shell.is-sidebar-collapsed .nav-link:focus-visible > .ki-icon { scale: 1.16; }
+  @media (hover: hover) and (pointer: fine) {
+    .app-shell.is-sidebar-collapsed .nav-link:hover > .ki-icon { scale: 1.24; }
+    .app-shell.is-sidebar-collapsed .nav-link:is(:has(+ .nav-link:hover), .nav-link:hover + .nav-link) > .ki-icon { scale: 1.1; }
+    .app-shell.is-sidebar-collapsed .brand--expand .brand-mark { transition: scale 220ms var(--ease-pop); }
+    .app-shell.is-sidebar-collapsed .brand--expand:hover .brand-mark { scale: 1.12; }
+  }
+}
+@keyframes rail-show { from { opacity: 0; transform: translateX(-6px) scale(.94); } }
+
+/* 3. 日期选择器网格与月份方向切换 */
+.themed-date__viewport {
+  overflow: hidden;
+  margin: -2px;
+  padding: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .themed-date__day {
+    transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease), scale 160ms var(--ease-pop);
+  }
+  .themed-date__grid.pill-host .themed-date__day.is-selected { transition-delay: 80ms; }
+  .themed-date__day:active { scale: .91; }
+  .themed-date__header button,
+  .themed-date__footer button {
+    transition: background-color 150ms var(--ease), color 150ms var(--ease), scale 150ms var(--ease-pop);
+  }
+  .themed-date__header button:active,
+  .themed-date__footer button:active { scale: .91; }
+  .themed-date__grid[data-dir="next"] { animation: calendar-slide-next 240ms cubic-bezier(.22, 1, .36, 1) both; }
+  .themed-date__grid[data-dir="prev"] { animation: calendar-slide-prev 240ms cubic-bezier(.22, 1, .36, 1) both; }
+}
+@keyframes calendar-slide-next { from { opacity: 0; translate: 18px 0; } }
+@keyframes calendar-slide-prev { from { opacity: 0; translate: -18px 0; } }
+
+/* 4. 首次数字滚入 CountUp（防折行） */
+.count-up { font-variant-numeric: tabular-nums; }
+.count-up[data-counting] { position: relative; -webkit-text-fill-color: transparent; }
+.count-up[data-counting]::after {
+  content: attr(data-counting);
+  position: absolute;
+  inset: 0;
+  white-space: nowrap;
+  text-align: start;
+  -webkit-text-fill-color: currentColor;
+}
+
+/* 5. 路由切换舞台布局 & 双轴渐进式加载（从上往下卡片 stagger + 内部条目从左往右 stagger） */
+.route-stage {
+  min-width: 0;
+  min-height: 100%;
+}
+.app-workspace:is(.is-settings, .is-documents, .is-build-status, .is-graph) .route-stage,
+.route-stage:has(> .status-page) {
+  height: 100%;
+}
+
+@keyframes route-enter {
+  from { opacity: 0; translate: 0 10px; }
+}
+@keyframes stage-in {
+  from { opacity: 0; translate: 0 12px; }
+}
+@keyframes home-pop {
+  from { opacity: 0; translate: 0 16px; scale: .95; }
+  64% { opacity: 1; translate: 0 -1px; scale: 1.006; }
+}
+@keyframes kemo-card-down {
+  from { opacity: 0; translate: 0 16px; scale: .988; }
+}
+@keyframes kemo-row-right {
+  from { opacity: 0; translate: -18px 0; }
+}
+@keyframes kemo-reveal-down {
+  from { opacity: 0; translate: 0 -6px; }
+}
+@keyframes label-arrive {
+  from { opacity: 0; translate: -6px; }
+}
+@keyframes number-in {
+  from { opacity: 0.3; translate: 0 4px; }
+}
+@keyframes tile-awake {
+  from { opacity: 0; translate: -14px 8px; scale: 0.98; }
+  to { opacity: 1; translate: 0; scale: 1; }
+}
+@keyframes process-unfold {
+  0%, 100% {
+    mask-image: linear-gradient(to right, #000 41%, transparent 59%);
+    mask-size: 250% 100%;
+  }
+  from { opacity: 0; mask-position: 100% 0; }
+  to { opacity: 1; mask-position: 0 0; }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .route-stage {
+    animation: route-enter 260ms var(--ease-out) both;
+  }
+
+  .app-shell { transition-duration: 320ms; }
+  .app-shell.is-sidebar-collapsed .nav-links.pill-host .nav-link.is-active {
+    transition-delay: 70ms;
+  }
+  .app-shell.is-sidebar-collapsed .brand--expand .brand-mark {
+    animation: stage-in 240ms var(--ease-out) backwards;
+  }
+  .sidebar-header,
+  .topbar-actions > .icon-btn,
+  .topbar-actions > .topbar-popover-anchor {
+    animation: label-arrive 280ms var(--ease-out) backwards;
+  }
+  .topbar-actions > .topbar-popover-anchor { animation-delay: 80ms; }
+  .topbar-actions > .icon-btn { animation-delay: 120ms; }
+
+  .app-shell:not(.is-sidebar-collapsed) :is(.brand-name, .nav-link > span) {
+    animation: label-arrive 205ms var(--ease-out) 60ms backwards;
+  }
+
+  /* 下拉选单与右键菜单前 6 项渐次落位（对齐 kemo-agent） */
+  [data-popover]:not([inert]) :is([role="option"], [role="menuitem"]):nth-child(-n+6) {
+    animation: number-in 215ms var(--ease-out) calc(40ms + var(--arrival, 0) * 34ms) backwards;
+  }
+  [data-popover] :is([role="option"], [role="menuitem"]) { --arrival: 0; }
+  [data-popover] :is([role="option"], [role="menuitem"]):nth-child(2) { --arrival: 1; }
+  [data-popover] :is([role="option"], [role="menuitem"]):nth-child(3) { --arrival: 2; }
+  [data-popover] :is([role="option"], [role="menuitem"]):nth-child(4) { --arrival: 3; }
+  [data-popover] :is([role="option"], [role="menuitem"]):nth-child(5) { --arrival: 4; }
+  [data-popover] :is([role="option"], [role="menuitem"]):nth-child(6) { --arrival: 5; }
+
+  /* 过程步骤与流式日志扫光展开（process-unfold，对齐 kemo-agent） */
+  :is(.build-steps, .runtime-task-item details[open] > ol, [data-cascade]) > :nth-child(-n+12) {
+    animation: process-unfold 380ms cubic-bezier(.25, .6, .3, 1) 240ms backwards;
+  }
+  :is(.build-steps, .runtime-task-item details[open] > ol, [data-cascade]) > :nth-child(1) { animation-delay: 0ms; }
+  :is(.build-steps, .runtime-task-item details[open] > ol, [data-cascade]) > :nth-child(2) { animation-delay: 40ms; }
+  :is(.build-steps, .runtime-task-item details[open] > ol, [data-cascade]) > :nth-child(3) { animation-delay: 80ms; }
+  :is(.build-steps, .runtime-task-item details[open] > ol, [data-cascade]) > :nth-child(4) { animation-delay: 120ms; }
+  :is(.build-steps, .runtime-task-item details[open] > ol, [data-cascade]) > :nth-child(5) { animation-delay: 160ms; }
+  :is(.build-steps, .runtime-task-item details[open] > ol, [data-cascade]) > :nth-child(6) { animation-delay: 200ms; }
+
+  /* 按钮与复选框克制按压回弹 */
+  .button {
+    transition: background-color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), box-shadow var(--dur-fast) var(--ease), transform 140ms var(--ease-pop);
+  }
+  .button:active:not(:disabled) {
+    transform: scale(0.975);
+  }
+
+  .page-intro,
+  .search-page-header,
+  .library-page-header,
+  .build-overview,
+  .settings-save-bar {
+    animation: stage-in 260ms var(--ease-out) backwards;
+  }
+
+  /* 顶部指标卡弹性阶梯入场 */
+  .status-metrics > .status-metric {
+    animation: home-pop 380ms var(--ease-out) backwards;
+    animation-delay: 50ms;
+  }
+  .status-metrics > .status-metric:nth-child(2) { animation-delay: 105ms; }
+  .status-metrics > .status-metric:nth-child(3) { animation-delay: 160ms; }
+  .status-metrics > .status-metric:nth-child(4) { animation-delay: 215ms; }
+  .status-metrics > .status-metric:nth-child(5) { animation-delay: 270ms; }
+
+  /* 工作区主栅格：侧栏与内容框温和落地 */
+  .status-layout,
+  .settings-layout,
+  .search-workbench,
+  .library-layout,
+  .build-workspace {
+    animation: stage-in 280ms var(--ease-out) 50ms backwards;
+  }
+
+  /* 从上往下：板块/分组卡片逐个渐进浮现 */
+  :is(
+    .settings-section,
+    .settings-cache-zone,
+    .settings-maintenance,
+    .status-details > .card,
+    .about-card,
+    .build-document-card,
+    .search-history__item,
+    .runtime-log-panel,
+    .result-column
+  ) {
+    --card-offset: 0ms;
+    animation: kemo-card-down 340ms var(--ease-out) var(--card-offset) backwards;
+  }
+  :is(.settings-panel, .status-details, .build-status-list, .search-history__list, .status-panel > .status-card, .about-page .status-panel) > :nth-child(1) { --card-offset: 30ms; }
+  :is(.settings-panel, .status-details, .build-status-list, .search-history__list, .status-panel > .status-card, .about-page .status-panel) > :nth-child(2) { --card-offset: 95ms; }
+  :is(.settings-panel, .status-details, .build-status-list, .search-history__list, .status-panel > .status-card, .about-page .status-panel) > :nth-child(3) { --card-offset: 160ms; }
+  :is(.settings-panel, .status-details, .build-status-list, .search-history__list, .status-panel > .status-card, .about-page .status-panel) > :nth-child(4) { --card-offset: 225ms; }
+  :is(.settings-panel, .status-details, .build-status-list, .search-history__list, .status-panel > .status-card, .about-page .status-panel) > :nth-child(5) { --card-offset: 290ms; }
+  :is(.settings-panel, .status-details, .build-status-list, .search-history__list, .status-panel > .status-card, .about-page .status-panel) > :nth-child(n+6) { --card-offset: 350ms; }
+
+  /* 每一条卡片内部：从左往右逐行渐进滑入 */
+  :is(
+    .settings-field,
+    .settings-theme-card,
+    .status-health-item,
+    .status-history tbody tr,
+    .library-file-row,
+    .library-tree > div,
+    .runtime-log-table tbody tr,
+    .build-overview__counts button,
+    .about-capabilities > div,
+    .about-license,
+    .node-result-card,
+    .relation-chain-card,
+    .rag-result-card
+  ) {
+    --row-delay: 40ms;
+    animation: kemo-row-right 300ms var(--ease-out) calc(var(--card-offset, 0ms) + var(--row-delay)) backwards;
+  }
+
+  :is(.settings-field-list, .settings-theme-grid, .status-health-list, .status-history tbody, .library-file-list, .library-tree, .runtime-log-table tbody, .build-overview__counts, .build-steps, .about-capabilities, .about-license-group, .node-result-grid, .relationship-results__list, .rag-result-list) > :nth-child(1) { --row-delay: 30ms; }
+  :is(.settings-field-list, .settings-theme-grid, .status-health-list, .status-history tbody, .library-file-list, .library-tree, .runtime-log-table tbody, .build-overview__counts, .build-steps, .about-capabilities, .about-license-group, .node-result-grid, .relationship-results__list, .rag-result-list) > :nth-child(2) { --row-delay: 72ms; }
+  :is(.settings-field-list, .settings-theme-grid, .status-health-list, .status-history tbody, .library-file-list, .library-tree, .runtime-log-table tbody, .build-overview__counts, .build-steps, .about-capabilities, .about-license-group, .node-result-grid, .relationship-results__list, .rag-result-list) > :nth-child(3) { --row-delay: 114ms; }
+  :is(.settings-field-list, .settings-theme-grid, .status-health-list, .status-history tbody, .library-file-list, .library-tree, .runtime-log-table tbody, .build-overview__counts, .build-steps, .about-capabilities, .about-license-group, .node-result-grid, .relationship-results__list, .rag-result-list) > :nth-child(4) { --row-delay: 156ms; }
+  :is(.settings-field-list, .settings-theme-grid, .status-health-list, .status-history tbody, .library-file-list, .library-tree, .runtime-log-table tbody, .build-overview__counts, .build-steps, .about-capabilities, .about-license-group, .node-result-grid, .relationship-results__list, .rag-result-list) > :nth-child(5) { --row-delay: 198ms; }
+  :is(.settings-field-list, .settings-theme-grid, .status-health-list, .status-history tbody, .library-file-list, .library-tree, .runtime-log-table tbody, .build-overview__counts, .build-steps, .about-capabilities, .about-license-group, .node-result-grid, .relationship-results__list, .rag-result-list) > :nth-child(6) { --row-delay: 240ms; }
+  :is(.settings-field-list, .settings-theme-grid, .status-health-list, .status-history tbody, .library-file-list, .library-tree, .runtime-log-table tbody, .build-overview__counts, .build-steps, .about-capabilities, .about-license-group, .node-result-grid, .relationship-results__list, .rag-result-list) > :nth-child(7) { --row-delay: 282ms; }
+  :is(.settings-field-list, .settings-theme-grid, .status-health-list, .status-history tbody, .library-file-list, .library-tree, .runtime-log-table tbody, .build-overview__counts, .build-steps, .about-capabilities, .about-license-group, .node-result-grid, .relationship-results__list, .rag-result-list) > :nth-child(n+8) { --row-delay: 320ms; }
+
+  /* 6. 卡片悬停抬升、手风琴与图谱工具微动效强化 */
+  .status-metric,
+  .settings-section,
+  .build-document-card,
+  .node-result-card,
+  .search-history__item,
+  .library-file-row {
+    transition: transform 200ms var(--ease-out), border-color 180ms var(--ease), background-color 180ms var(--ease), box-shadow 200ms var(--ease);
+  }
+  .status-metric:hover,
+  .node-result-card:hover,
+  .search-history__item:hover {
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-md);
+  }
+  .build-document-card:hover {
+    border-color: var(--border-strong);
+    box-shadow: var(--shadow-md);
+  }
+  .build-document-card__body,
+  .settings-field-help[open] > p,
+  .runtime-task-item details[open] > ol,
+  .about-license[open] > .about-license__body {
+    animation: kemo-reveal-down 240ms var(--ease-out) both;
+  }
+
+  .graph-fullscreen-button {
+    transition: border-color 160ms var(--ease), background-color 160ms var(--ease), color 160ms var(--ease), transform 160ms var(--ease-pop), box-shadow 180ms var(--ease);
+  }
+  .graph-fullscreen-button:active:not(:disabled) {
+    transform: scale(0.955);
+  }
+}

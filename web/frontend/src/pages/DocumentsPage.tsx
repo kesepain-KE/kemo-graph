@@ -3,13 +3,17 @@ import {
   FolderOpen, FolderPlus, Maximize2, Minimize2, MoreHorizontal, Network, Pencil,
   Plus, RefreshCw, Save, Scissors, Search, Trash2, Upload, X,
 } from "lucide-react";
-import { lazy, Suspense, useEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent, type MouseEvent } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, ApiClientError } from "../api/api";
+import { api, ApiClientError, submissionError } from "../api/api";
 import { ErrorNotice, InfoNotice, LoadingState } from "../components/Feedback";
 import { LibraryContextMenu, type LibraryMenuItem } from "../components/LibraryContextMenu";
 import { MarkdownPreview } from "../components/MarkdownPreview";
+import { RefreshButton } from "../components/RefreshButton";
+import { SelectionPill } from "../components/SelectionPill";
 import { useRuntimeTasks } from "../context/RuntimeTasksContext";
+import { panelMotion, readModalOrigin, resolveOriginRect } from "../utils/modalMotion";
+import { manualRefresh } from "../utils/refreshFeedback";
 import type { LibraryData, LibraryEntry, OriginalPreview, ProcessedDocument } from "../types/api";
 import "../styles/library.css";
 
@@ -151,14 +155,42 @@ function PasteConflictDialog({ clipboard, onCancel, onKeepBoth }: {
   clipboard: FileClipboard; onCancel: () => void; onKeepBoth: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => { const element = dialog.current; element?.showModal(); return () => element?.close(); }, []);
+  const originRef = useRef<ReturnType<typeof readModalOrigin>>(undefined);
+  const motionRef = useRef<Animation | undefined>(undefined);
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    if (!element) return undefined;
+    originRef.current = readModalOrigin();
+    element.showModal();
+    motionRef.current = panelMotion(element, resolveOriginRect(originRef.current), true, motionRef.current);
+    return () => {
+      motionRef.current?.cancel();
+      element.close();
+    };
+  }, []);
+  const dismiss = (after: () => void) => {
+    const element = dialog.current;
+    if (!element || element.inert) return;
+    element.inert = true;
+    const exit = panelMotion(element, resolveOriginRect(originRef.current), false, motionRef.current);
+    motionRef.current = exit;
+    if (!exit) {
+      after();
+      return;
+    }
+    void exit.finished.then(() => {
+      if (dialog.current === element) after();
+    }, () => {
+      if (dialog.current === element) after();
+    });
+  };
   return <dialog ref={dialog} className="library-dialog" aria-labelledby="library-conflict-title"
-    onCancel={(event) => { event.preventDefault(); onCancel(); }}>
+    onCancel={(event) => { event.preventDefault(); dismiss(onCancel); }}>
     <header><h2 id="library-conflict-title">目标位置已有同名项目</h2>
-      <button type="button" className="icon-button" aria-label="取消粘贴" onClick={onCancel}><X size={18} /></button></header>
+      <button type="button" className="icon-button" aria-label="取消粘贴" onClick={() => dismiss(onCancel)}><X size={18} /></button></header>
     <p>“{clipboard.entry.name}”已存在。保留两者会自动为粘贴的项目添加“副本”名称，已有内容不会被覆盖。</p>
-    <footer><button type="button" className="button button--secondary" onClick={onCancel}>取消</button>
-      <button type="button" className="button button--primary" onClick={onKeepBoth}>保留两者</button></footer>
+    <footer><button type="button" className="button button--secondary" onClick={() => dismiss(onCancel)}>取消</button>
+      <button type="button" className="button button--primary" onClick={() => dismiss(onKeepBoth)}>保留两者</button></footer>
   </dialog>;
 }
 
@@ -196,15 +228,19 @@ export function DocumentsPage() {
   const layout = useRef<HTMLDivElement>(null);
   const treePane = useRef<HTMLElement>(null);
   const listPane = useRef<HTMLElement>(null);
+  const previewPane = useRef<HTMLElement>(null);
+  const expandOriginRect = useRef<DOMRect | undefined>(undefined);
+  const expandMotion = useRef<Animation | undefined>(undefined);
+  const didInitExpand = useRef(false);
   const drag = useRef<{ index: number; x: number; widths: number[] } | null>(null);
   const view = useRef({ directory, selectedPath, dirty: false });
-  const { tasks, createTask, updateTask, refreshServerTasks } = useRuntimeTasks();
+  const { tasks, sync, createTask, updateTask, refreshServerTasks } = useRuntimeTasks();
   const selected = library && findEntry(library.tree, selectedPath);
   const selectedFile = selected?.kind === "file" ? selected : null;
   const dirty = editing && draft !== (preview?.content ?? "");
   view.current = { directory, selectedPath, dirty };
   const trackedTask = trackedBuild && tasks.find((task) => task.serverJobId === trackedBuild.id);
-  const buildStatus = trackedTask?.status ?? "queued";
+  const buildStatus = sync === "offline" ? "unknown" : trackedTask?.status ?? "unknown";
   const entries = library?.directory === directory ? library.entries : [];
 
   useEffect(() => {
@@ -269,7 +305,7 @@ export function DocumentsPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedFile?.path, selectedFile?.modified_at, selectedFile?.source_id, previewMode, previewRevision]);
   useEffect(() => {
-    if (buildStatus === "completed" || buildStatus === "failed") {
+    if (buildStatus === "completed" || buildStatus === "failed" || buildStatus === "interrupted") {
       setRevision((value) => value + 1);
       if (previewMode === "processed") setPreviewRevision((value) => value + 1);
     }
@@ -335,13 +371,45 @@ export function DocumentsPage() {
   };
   const refresh = () => {
     if (!allowNavigation()) return;
-    void run(async () => {
-      const result = await api.refreshLibrary();
-      setRevision((value) => value + 1); setPreviewRevision((value) => value + 1);
-      if (result.errors.length) setError(result.errors.map((item) => `${item.path}：${item.message}`).join("；"));
-      else setNotice(`已刷新目录，更新 ${result.updated.length} 个文件。`);
+    void manualRefresh(async () => {
+      let ok = false;
+      await run(async () => {
+        const result = await api.refreshLibrary();
+        setRevision((value) => value + 1); setPreviewRevision((value) => value + 1);
+        if (result.errors.length) setError(result.errors.map((item) => `${item.path}：${item.message}`).join("；"));
+        else setNotice(`已刷新目录，更新 ${result.updated.length} 个文件。`);
+        ok = true;
+      });
+      return ok;
     });
   };
+  useLayoutEffect(() => {
+    if (!didInitExpand.current) {
+      didInitExpand.current = true;
+      return;
+    }
+    const pane = previewPane.current;
+    if (!pane) return;
+    if (expanded) {
+      expandMotion.current = panelMotion(pane, expandOriginRect.current, true, expandMotion.current);
+    } else if (expandOriginRect.current) {
+      const box = pane.getBoundingClientRect();
+      const from = expandOriginRect.current;
+      if (pane.animate && box.width && box.height && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+        const dx = from.left - box.left + (from.width - box.width) / 2;
+        const dy = from.top - box.top + (from.height - box.height) / 2;
+        expandMotion.current?.cancel();
+        expandMotion.current = pane.animate(
+          [
+            { transform: `translate(${dx}px, ${dy}px) scale(${from.width / box.width}, ${from.height / box.height})` },
+            { transform: "none" },
+          ],
+          { duration: 300, easing: "cubic-bezier(.22, 1, .36, 1)" },
+        );
+      }
+      expandOriginRect.current = undefined;
+    }
+  }, [expanded]);
   const importFiles = async (files: FileList | null) => {
     if (!files?.length) return;
     const targetDirectory = importDirectory.current;
@@ -366,9 +434,9 @@ export function DocumentsPage() {
     if (fileInput.current) fileInput.current.value = "";
   };
   const build = (path: string, reprocess = false) => void run(async () => {
-    const result = await api.buildLibraryEntry(path, reprocess);
+    const result = await api.buildLibraryEntry(path, reprocess).catch(error => { throw new Error(submissionError(error)); });
     setTrackedBuild({ id: result.job_id, title: `${reprocess ? "重新预处理并构建" : "重新构建"} · ${basename(path) || "根目录"}` });
-    await refreshServerTasks();
+    await refreshServerTasks(result);
   });
   const remove = (entry: LibraryEntry) => {
     if (!window.confirm(`确认永久删除“${entry.name}”${entry.kind === "directory" ? "及其全部内容" : ""}？原文件、预处理文件及对应图谱与向量索引将一并删除，此操作不可恢复。`)) return;
@@ -550,13 +618,13 @@ export function DocumentsPage() {
   return <section className="library-page">
     <header className="library-page-header"><h1>知识库</h1><div className="library-page-actions">
       <label className="search-field"><Search size={17} /><input aria-label="按名称或路径搜索" placeholder="按名称或路径搜索…" value={query} onChange={(event) => setQuery(event.target.value)} /></label>
-      <button type="button" className="button button--secondary" disabled={busy} onClick={refresh}><RefreshCw size={16} className={busy ? "spin" : ""} /><span>刷新</span></button>
+      <RefreshButton className="button button--secondary" iconSize={16} busy={busy} disabled={busy} onClick={refresh}><span>刷新</span></RefreshButton>
     </div></header>
     <input ref={fileInput} type="file" multiple hidden onChange={(event) => void importFiles(event.target.files)} />
     {error && <ErrorNotice message={error} />}{notice && <InfoNotice message={notice} />}
     {trackedBuild && <div className={`library-build-feedback is-${buildStatus}`} role="status">
-      <Network size={17} /><div><strong>{trackedBuild.title} · {{ queued: "等待中", running: "处理中", completed: "已完成", failed: "失败", interrupted: "待核查" }[buildStatus]}</strong>
-        <span>{trackedTask?.detail ?? "已加入后台队列，可以继续浏览目录。"}{buildStatus === "running" && trackedTask?.progress !== undefined ? ` · ${Math.round(trackedTask.progress * 100)}%` : ""}</span></div>
+      <Network size={17} /><div><strong>{trackedBuild.title} · {{ queued: "等待中", running: "处理中", completed: "已完成", failed: "失败", interrupted: "服务中断", unknown: "待核查" }[buildStatus]}</strong>
+        <span>{sync === "offline" ? "任务同步失败，请核对运行记录。" : trackedTask?.detail ?? "尚未取得任务状态，请核对运行记录。"}</span></div>
       <Link to="/build-status">查看构建状态</Link><button type="button" className="icon-button" aria-label="隐藏构建提示" onClick={() => setTrackedBuild(null)}><X size={15} /></button>
     </div>}
     <div ref={layout} className="library-layout" style={{ gridTemplateColumns: `${widths[0]}fr 8px ${widths[1]}fr 8px ${widths[2]}fr` }}>
@@ -580,7 +648,7 @@ export function DocumentsPage() {
         onKeyDown={(event) => shortcuts(event, "list")} onContextMenu={(event) => openMenu(event, null, "list")}>
         <header className="library-pane-header"><DirectoryBreadcrumb directory={directory} searching={Boolean(query)} onOpen={navigateDirectory} />
           <button type="button" className="icon-button" aria-label="构建当前目录的图谱" title="构建当前目录的图谱" disabled={busy} onClick={() => build(directory)}><Network size={17} /></button></header>
-        <div className="library-file-list" aria-busy={loading}>
+        <div key={directory} className="library-file-list" aria-busy={loading}>
           {inline?.kind === "create" && inline.directory === directory && <article className="library-file-row is-naming">
             <div className="library-file-select">{inline.entryKind === "directory" ? <FolderPlus size={20} /> : <FilePlus2 size={20} />}
               <InlineEntryName key={`create-${inline.entryKind}-${inline.directory}`} action={inline} busy={busy} onSubmit={submitName} onCancel={cancelInline} /></div>
@@ -615,16 +683,23 @@ export function DocumentsPage() {
       </section>
       {separator(1)}
       {expanded && <button type="button" className="library-preview-backdrop" aria-label="关闭展开预览"
-        onClick={() => setExpanded(false)} />}
-      <section className={`library-pane library-preview ${expanded ? "is-expanded" : ""}`} aria-label="文件内容预览">
+        onClick={() => {
+          expandOriginRect.current = previewPane.current?.getBoundingClientRect();
+          setExpanded(false);
+        }} />}
+      <section ref={previewPane} className={`library-pane library-preview ${expanded ? "is-expanded" : ""}`} aria-label="文件内容预览">
         <header className="library-pane-header library-preview-header"><div className="library-preview-heading"><div className="library-preview-title">
           <h2 title={selectedFile?.name}>{selectedFile?.name ?? "文件预览"}</h2>
           {selectedFile && <span>{previewMode === "processed" ? processed ? formatSize(processed.size) : "—" : formatSize(selectedFile.size)}</span>}
-          <button type="button" className="icon-button" aria-label={expanded ? "退出展开预览" : "展开预览"} title={expanded ? "退出展开预览" : "展开预览"} onClick={() => setExpanded((value) => !value)}>{expanded ? <Minimize2 size={17} /> : <Maximize2 size={17} />}</button>
+          <button type="button" className="icon-button" aria-label={expanded ? "退出展开预览" : "展开预览"} title={expanded ? "退出展开预览" : "展开预览"} onClick={() => {
+            expandOriginRect.current = previewPane.current?.getBoundingClientRect();
+            setExpanded((value) => !value);
+          }}>{expanded ? <Minimize2 size={17} /> : <Maximize2 size={17} />}</button>
         </div><p title={previewMode === "processed" ? processed?.processed_path : selectedFile?.path}>
           {selectedFile ? previewMode === "processed" ? processed?.relative_path ?? "正在定位预处理文件…" : `根目录 / ${selectedFile.path}` : "选择文件查看完整内容"}
         </p></div>
-          {selectedFile && <div className="library-preview-tools"><div className="library-preview-tabs">
+          {selectedFile && <div className="library-preview-tools"><div className="library-preview-tabs pill-host">
+            <SelectionPill value={editing ? "edit" : "preview"} elastic />
             <button type="button" aria-pressed={!editing} onClick={() => { if (allowNavigation()) { setDraft(preview?.content ?? ""); setEditing(false); } }}>预览</button>
             <button type="button" aria-pressed={editing} disabled={busy || previewMode !== "original" || !preview?.editable || !selectedFile.source_id}
               title={previewMode === "processed" ? "处理稿可在构建状态页编辑" : preview?.editable ? selectedFile.source_id ? "编辑原文件" : "刷新后可编辑此文件" : "此格式请下载后使用本地应用编辑"}

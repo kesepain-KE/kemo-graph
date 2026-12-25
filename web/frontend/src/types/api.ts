@@ -97,7 +97,7 @@ export type GraphNodeDetails = GraphNode & {
   sources: Array<{
     source_id: string;
     source_path: string | null;
-    original_path: string | null;
+    original_path?: string | null;
     relative_path: string | null;
     exists_status: string | null;
     evidence: string | null;
@@ -309,9 +309,9 @@ export type DocumentRecord = {
 export type ProcessedDocument = {
   source_id: string;
   source_path: string | null;
-  original_path: string;
+  original_path?: string;
   relative_path: string;
-  processed_path: string;
+  processed_path?: string;
   size: number;
   modified_at: string;
   content_hash: string;

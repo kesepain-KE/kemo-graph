@@ -6,6 +6,8 @@ import type {
   GraphVisualizationNode,
 } from "../../../types/api";
 
+type GraphReader = Pick<typeof api, "graphVisualizationMeta" | "graphVisualizationNodes" | "graphVisualizationEdges" | "getDocuments">;
+
 const NODE_PAGE_SIZE = 1000;
 const EDGE_PAGE_SIZE = 2000;
 const SNAPSHOT_ATTEMPTS = 3;
@@ -26,11 +28,11 @@ export type GraphCatalog = {
   meta: GraphVisualizationMetaData;
 };
 
-export async function loadGraphCatalog(): Promise<GraphCatalog> {
+export async function loadGraphCatalog(client: GraphReader = api): Promise<GraphCatalog> {
   let lastError: unknown = null;
   for (let attempt = 0; attempt < SNAPSHOT_ATTEMPTS; attempt += 1) {
     try {
-      return await loadGraphCatalogSnapshot();
+      return await loadGraphCatalogSnapshot(client);
     } catch (caught) {
       lastError = caught;
       if (!isGraphRevisionChanged(caught)) throw caught;
@@ -39,12 +41,12 @@ export async function loadGraphCatalog(): Promise<GraphCatalog> {
   throw lastError ?? new GraphSnapshotChangedError();
 }
 
-async function loadGraphCatalogSnapshot(): Promise<GraphCatalog> {
-  const meta = await api.graphVisualizationMeta();
+async function loadGraphCatalogSnapshot(client: GraphReader): Promise<GraphCatalog> {
+  const meta = await client.graphVisualizationMeta();
   const pages = Math.ceil(meta.node_count / NODE_PAGE_SIZE);
   const responses = await Promise.all(
     Array.from({ length: pages }, (_, index) => (
-      api.graphVisualizationNodes(index + 1, NODE_PAGE_SIZE, meta.revision)
+      client.graphVisualizationNodes(index + 1, NODE_PAGE_SIZE, meta.revision)
     )),
   );
   const nodes = responses.flatMap((response) => response.nodes);
@@ -79,11 +81,12 @@ async function loadGraphCatalogSnapshot(): Promise<GraphCatalog> {
 
 export async function loadGlobalEdges(
   meta: GraphVisualizationMetaData,
+  client: GraphReader = api,
 ): Promise<GraphEdge[]> {
   const pages = Math.ceil(meta.edge_count / EDGE_PAGE_SIZE);
   const responses = await Promise.all(
     Array.from({ length: pages }, (_, index) => (
-      api.graphVisualizationEdges(index + 1, EDGE_PAGE_SIZE, meta.revision)
+      client.graphVisualizationEdges(index + 1, EDGE_PAGE_SIZE, meta.revision)
     )),
   );
   const edges = responses.flatMap((response) => response.edges);
@@ -100,12 +103,12 @@ export async function loadGlobalEdges(
   return edges;
 }
 
-export async function loadGraphSourceLabels(): Promise<Map<string, string>> {
-  const first = await api.getDocuments(1, 100, "all");
+export async function loadGraphSourceLabels(client: GraphReader = api): Promise<Map<string, string>> {
+  const first = await client.getDocuments(1, 100, "all");
   const remaining = await Promise.all(
     Array.from(
       { length: Math.max(0, first.pagination.total_pages - 1) },
-      (_, index) => api.getDocuments(index + 2, 100, "all"),
+      (_, index) => client.getDocuments(index + 2, 100, "all"),
     ),
   );
   return new Map(
@@ -113,7 +116,7 @@ export async function loadGraphSourceLabels(): Promise<Map<string, string>> {
       .flatMap((page) => page.documents)
       .map((document) => [
         document.source_id,
-        document.source_path || document.original_path || document.source_id,
+        document.source_path || document.original_path || document.relative_path || document.source_id,
       ]),
   );
 }

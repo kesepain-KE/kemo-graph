@@ -1,5 +1,5 @@
 .about-page .status-content { padding: 0 4px 4px 0; }
-.about-card > h3 { margin: 0; padding: 17px 22px; border-bottom: 1px solid var(--line); font-size: 14px; font-weight: 600; }
+.about-card > h3 { margin: 0 22px; padding: 17px 0; border-bottom: 1px solid var(--line); font-size: 14px; font-weight: 600; }
 .about-card__body { display: grid; gap: 16px; padding: 22px; min-width: 0; }
 .about-card__body p { margin: 0; line-height: 1.8; color: var(--text-soft); }
 .about-portrait { display: block; justify-self: center; width: 126px; height: 126px; object-fit: contain; margin: 6px 0; animation: about-float 6s ease-in-out infinite; }

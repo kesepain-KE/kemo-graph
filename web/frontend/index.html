@@ -10,6 +10,20 @@
       content="kemo-graph 本地知识图谱管理、可视化与混合检索界面"
     />
     <title>kemo-graph</title>
+    <script>
+      try {
+        var a = JSON.parse(localStorage.getItem('kemo-graph:appearance') || '{}');
+        var r = document.documentElement;
+        r.dataset.theme = a.theme === 'dark' ? 'dark' : 'light';
+        r.dataset.fontSize = (a.fontSize === 'small' || a.fontSize === 'large') ? a.fontSize : 'medium';
+        r.dataset.density = (a.density === 'compact' || a.density === 'dense') ? a.density : 'comfortable';
+        r.style.colorScheme = r.dataset.theme;
+        if (r.dataset.theme === 'dark') {
+          var m = document.querySelector('meta[name="theme-color"]');
+          if (m) m.content = '#191816';
+        }
+      } catch (e) {}
+    </script>
   </head>
   <body>
     <div id="root"></div>

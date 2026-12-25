@@ -1,4 +1,4 @@
-import { Check, ChevronDown } from "lucide-react";
+import { ChevronDown } from "lucide-react";
 import {
   useEffect,
   useId,
@@ -8,6 +8,7 @@ import {
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
+import { useTransitionPresence } from "../hooks/useTransitionPresence";
 
 export type ThemedSelectOption = {
   value: string;
@@ -44,10 +45,12 @@ export function ThemedSelect({
 }: ThemedSelectProps) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [edge, setEdge] = useState<"top-right" | "bottom-right">("top-right");
   const [menuPosition, setMenuPosition] = useState<MenuPosition | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const present = useTransitionPresence(open, menuRef, "opacity");
   const listboxId = useId();
   const selectedIndex = options.findIndex((option) => option.value === value);
   const selected = selectedIndex >= 0 ? options[selectedIndex] : undefined;
@@ -87,6 +90,7 @@ export function ThemedSelect({
     const opensUp = below < 180 && above > below;
     const available = Math.max(96, opensUp ? above : below);
     const maxHeight = Math.min(280, available);
+    setEdge(opensUp ? "bottom-right" : "top-right");
     setMenuPosition({
       left,
       width,
@@ -98,10 +102,7 @@ export function ThemedSelect({
   };
 
   useLayoutEffect(() => {
-    if (!open) {
-      setMenuPosition(null);
-      return undefined;
-    }
+    if (!open) return undefined;
     updatePosition();
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
@@ -192,13 +193,16 @@ export function ThemedSelect({
         <span>{selected?.label ?? placeholder}</span>
         <ChevronDown size={15} />
       </button>
-      {open && menuPosition ? createPortal(
+      {present && menuPosition ? createPortal(
         <div
           id={listboxId}
           ref={menuRef}
           className="themed-select__menu"
           role="listbox"
           aria-label={ariaLabel}
+          data-popover={edge}
+          inert={open ? undefined : ""}
+          aria-hidden={!open}
           style={menuStyle}
         >
           {options.map((option, index) => (
@@ -214,12 +218,12 @@ export function ThemedSelect({
               onClick={() => selectAt(index)}
             >
               <span>{option.label}</span>
-              {option.value === value ? <Check size={14} /> : null}
+              <svg className="select-check" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m5 12.5 4.5 4.5L19 7.5" />
+              </svg>
             </button>
           ))}
         </div>,
-        // A modal dialog makes body-level portals inert and hides them behind
-        // its top layer. Keep the themed menu inside its owning dialog.
         rootRef.current?.closest("dialog") ?? document.body,
       ) : null}
     </div>

@@ -24,7 +24,11 @@ import { Link, useNavigate } from "react-router-dom";
 
 import { api } from "../api/api";
 import { ErrorNotice, LoadingState } from "../components/Feedback";
+import { RefreshButton } from "../components/RefreshButton";
 import { SearchProgressCard, searchModeHelp } from "../components/SearchProgressCard";
+import { SelectionPill } from "../components/SelectionPill";
+import { useTransitionPresence } from "../hooks/useTransitionPresence";
+import { manualRefresh } from "../utils/refreshFeedback";
 import {
   useSearchSession,
   type SearchResult,
@@ -489,7 +493,7 @@ export function SearchResultPanels({
     <section className="search-results" ref={browserRef} aria-label="检索结果与依据">
       <div className="search-result-view-bar">
         {tabs.length ? (
-          <div className="search-result-tabs" role="tablist" aria-label="检索结果分类"
+          <div className="search-result-tabs pill-host pill-host--underline" role="tablist" aria-label="检索结果分类"
             onKeyDown={(event) => {
               const index = tabs.findIndex((tab) => tab.id === activeId);
               const next = event.key === "ArrowRight" ? (index + 1) % tabs.length
@@ -500,6 +504,7 @@ export function SearchResultPanels({
               setSelectedTab(tabs[next].id);
               event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="tab"]')[next].focus();
             }}>
+            <SelectionPill value={activeId} selector=".search-result-tab.is-active" />
             {tabs.map(({ id, label, icon: Icon, count }) => (
               <button type="button" role="tab" key={id} id={`${resultId}-${id}`}
                 aria-label={label} aria-selected={activeId === id} aria-controls={`${resultId}-content`}
@@ -512,7 +517,8 @@ export function SearchResultPanels({
             ))}
           </div>
         ) : <strong className="search-result-label">检索结果</strong>}
-        <div className="search-result-view-switch" role="group" aria-label="结果显示方式">
+        <div className="search-result-view-switch pill-host pill-host--track" role="group" aria-label="结果显示方式">
+          <SelectionPill value={displayMode} selector="button.is-active" />
           <button type="button" className={displayMode === "markdown" ? "is-active" : ""}
             aria-pressed={displayMode === "markdown"} onClick={() => onDisplayModeChange("markdown")}>
             <FileText size={14} />Markdown
@@ -578,15 +584,19 @@ export function SearchPage() {
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [historyNotice, setHistoryNotice] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
-  const loadHistory = useCallback(async () => {
+  const historyDrawerRef = useRef<HTMLDivElement>(null);
+  const drawerMounted = useTransitionPresence(historyOpen, historyDrawerRef, "opacity");
+  const loadHistory = useCallback(async (): Promise<boolean> => {
     setHistoryLoading(true);
     setHistoryError(null);
     try {
       const data = await api.getSearchCache(1, 30);
       setHistoryItems(data.items);
       setHistoryTotal(data.total);
+      return true;
     } catch (caught) {
       setHistoryError(caught instanceof Error ? caught.message : "无法读取搜索历史");
+      return false;
     } finally {
       setHistoryLoading(false);
     }
@@ -705,7 +715,8 @@ export function SearchPage() {
           </form>
 
           <div className="search-controls">
-            <div className="search-mode-switch" role="tablist" aria-label="检索模式">
+            <div className="search-mode-switch pill-host pill-host--track" role="tablist" aria-label="检索模式">
+              <SelectionPill value={mode} selector="button.is-active" />
               {modes.map(({ value, label, icon: Icon }) => (
                 <button
                   type="button"
@@ -767,8 +778,8 @@ export function SearchPage() {
         </div>
       </div>
 
-      {historyOpen ? (
-        <div className="search-history-drawer">
+      {drawerMounted ? (
+        <div className="search-history-drawer" ref={historyDrawerRef} inert={historyOpen ? undefined : ""}>
           <button
             className="search-history-drawer__backdrop"
             type="button"
@@ -785,14 +796,15 @@ export function SearchPage() {
           <header className="search-history__header">
             <span className="search-history__icon"><History size={18} /></span>
             <span><strong id="search-history-title">搜索历史</strong><small>{historyTotal} 条记录</small></span>
-            <button
+            <RefreshButton
+              busy={historyLoading}
               disabled={historyLoading}
-              onClick={() => void loadHistory()}
+              onClick={() => void manualRefresh(async () => {
+                if (!(await loadHistory())) throw new Error("无法读取搜索历史");
+              })}
               title="刷新历史"
-              type="button"
-            >
-              <RefreshCw className={historyLoading ? "spin" : ""} size={15} />
-            </button>
+              aria-label="刷新历史"
+            />
             <button
               onClick={() => setHistoryOpen(false)}
               title="关闭历史"

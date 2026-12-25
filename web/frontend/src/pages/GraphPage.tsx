@@ -4,7 +4,6 @@ import {
   Minimize2,
   Network,
   Settings2,
-  RefreshCw,
 } from "lucide-react";
 import {
   useEffect,
@@ -15,11 +14,14 @@ import {
   type PointerEvent as ReactPointerEvent,
   type WheelEvent,
 } from "react";
+import { useStore } from "../context/StoreContext";
 import { useSearchParams } from "react-router-dom";
 
-import { api } from "../api/api";
+import { api, submissionError } from "../api/api";
 import { ErrorNotice, LoadingState } from "../components/Feedback";
 import { PageIntro } from "../components/PageIntro";
+import { RefreshButton } from "../components/RefreshButton";
+import { manualRefresh } from "../utils/refreshFeedback";
 import { useRuntimeTasks } from "../context/RuntimeTasksContext";
 import { GraphControlPanel } from "../features/graph/GraphControlPanel";
 import { GraphDetails } from "../features/graph/GraphDetails";
@@ -39,6 +41,7 @@ import {
 } from "../features/graph/data/GraphDataLoader";
 import { makeLayoutCacheKey } from "../features/graph/data/GraphPositionCache";
 import {
+  cloneDefaults,
   loadGraphPreferences,
   resolveSemanticNodeVisualStyle,
   saveGraphPreferences,
@@ -467,13 +470,14 @@ export function GraphPage() {
   const viewportRef = useRef<GraphViewportHandle>(null);
   const fallbackRef = useRef<Pick<GraphViewportHandle, "focusSelected" | "resetView">>(null);
   const fullscreenRef = useRef<HTMLDivElement>(null);
+  const { client, id, portable } = useStore();
   const [searchParams, setSearchParams] = useSearchParams();
   const { refreshServerTasks } = useRuntimeTasks();
   const [catalog, setCatalog] = useState<GraphCatalog | null>(null);
   const [localGraph, setLocalGraph] = useState<GraphNeighborhoodData | null>(null);
   const [globalEdges, setGlobalEdges] = useState<GraphEdge[] | null>(null);
   const [sourceLabels, setSourceLabels] = useState<Map<string, string>>(new Map());
-  const [preferences, setPreferences] = useState(loadGraphPreferences);
+  const [preferences, setPreferences] = useState(portable ? cloneDefaults : loadGraphPreferences);
   const [loading, setLoading] = useState(true);
   const [graphLoading, setGraphLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -493,27 +497,42 @@ export function GraphPage() {
   const viewMode = preferences.view.mode;
   const depth = preferences.view.depth;
 
-  useEffect(() => saveGraphPreferences(preferences), [preferences]);
+  useEffect(() => { if (!portable) saveGraphPreferences(preferences); }, [preferences, portable]);
 
   useEffect(() => {
     const syncFullscreenState = () => {
-      const active = document.fullscreenElement === fullscreenRef.current;
+      const container = fullscreenRef.current;
+      const active = document.fullscreenElement === container;
       setIsFullscreen(active);
+      if (container && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+        container.animate(
+          active
+            ? [
+                { opacity: 0.72, transform: "scale(0.955)" },
+                { opacity: 1, transform: "scale(1)" },
+              ]
+            : [
+                { opacity: 0.84, transform: "scale(1.03)" },
+                { opacity: 1, transform: "scale(1)" },
+              ],
+          { duration: 320, easing: "cubic-bezier(0.16, 1, 0.3, 1)" },
+        );
+      }
       requestAnimationFrame(() => viewportRef.current?.reheat());
     };
     document.addEventListener("fullscreenchange", syncFullscreenState);
     return () => document.removeEventListener("fullscreenchange", syncFullscreenState);
   }, []);
 
-  const loadGraph = async () => {
+  const loadGraph = async (): Promise<boolean> => {
     setLoading(true);
     setError(null);
     try {
       const [graph, labels] = await Promise.all([
-        loadGraphCatalog(),
-        loadGraphSourceLabels().catch(() => new Map<string, string>()),
+        loadGraphCatalog(client),
+        loadGraphSourceLabels(client).catch(() => new Map<string, string>()),
       ]);
-      const edges = await loadGlobalEdges(graph.meta);
+      const edges = await loadGlobalEdges(graph.meta, client);
       setCatalog(graph);
       setSourceLabels(labels);
       setLocalGraph(null);
@@ -532,21 +551,23 @@ export function GraphPage() {
       } else {
         setSelectedId(null);
       }
+      return true;
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "无法加载图谱");
+      return false;
     } finally {
       setLoading(false);
     }
   };
 
   const summarizeGroups = async () => {
+    if (portable) return;
     setSummarySubmitting(true);
     setError(null);
     try {
-      await api.startSummarizeJob();
-      await refreshServerTasks();
+      await refreshServerTasks(await api.startSummarizeJob());
     } catch (caught) {
-      setError(caught instanceof Error ? caught.message : "无法启动节点群总结");
+      setError(submissionError(caught));
     } finally {
       setSummarySubmitting(false);
     }
@@ -569,7 +590,7 @@ export function GraphPage() {
       try {
         if (viewMode === "local") {
           setLocalGraph(null);
-          const neighborhood = await api.graphNeighborhood(selectedId, {
+          const neighborhood = await client.graphNeighborhood(selectedId, {
             depth,
             direction: "both",
             limit: 5000,
@@ -808,7 +829,7 @@ export function GraphPage() {
     visibleEdges,
     viewMode,
   ]);
-  const layoutKey = useMemo(() => makeLayoutCacheKey(
+  const layoutKey = useMemo(() => id + "|" + makeLayoutCacheKey(
     catalog?.revision ?? "empty",
     "global",
     null,
@@ -816,7 +837,7 @@ export function GraphPage() {
     preferences.force,
     preferences.appearance.nodeScale,
   ), [
-    catalog?.revision,
+    id, catalog?.revision,
     preferences.appearance.nodeScale,
     preferences.force,
   ]);
@@ -830,7 +851,7 @@ export function GraphPage() {
       ...current,
       view: { ...current.view, mode: "local" },
     }));
-    setSearchParams({ node: nodeId }, { replace: true });
+    setSearchParams(portable ? { store: id, node: nodeId } : { node: nodeId }, { replace: true });
     return true;
   };
 
@@ -880,13 +901,16 @@ export function GraphPage() {
                 setFocusRequest((current) => current + 1);
               }} />
             <div className="graph-page-actions">
-            <button className="button button--secondary" type="button" onClick={() => {
+            <RefreshButton className="button button--secondary" iconSize={16} busy={loading} onClick={() => {
               if (detailsDirty && !window.confirm("放弃尚未保存的摘要修改并刷新图谱？")) return;
-              setDetailsDirty(false); void loadGraph();
+              setDetailsDirty(false);
+              void manualRefresh(async () => {
+                if (!(await loadGraph())) throw new Error("无法加载图谱");
+              });
             }} disabled={loading}>
-              <RefreshCw className={loading ? "spin" : ""} size={16} />刷新图谱
-            </button>
-            <button
+              刷新图谱
+            </RefreshButton>
+            {!portable && <button
               className="button button--primary"
               type="button"
               onClick={() => void summarizeGroups()}
@@ -895,7 +919,7 @@ export function GraphPage() {
             >
               <Network className={summarySubmitting ? "spin" : ""} size={16} />
               {summarySubmitting ? "正在提交" : "总结节点群"}
-            </button>
+            </button>}
             </div>
           </>
         }
@@ -981,7 +1005,9 @@ export function GraphPage() {
                   isCore={selectedIsCore}
                   sourceLabels={sourceLabels}
                   onSelect={selectNode}
-                  onChanged={loadGraph}
+                  onChanged={async () => {
+                    await loadGraph();
+                  }}
                   onDirtyChange={setDetailsDirty}
                 />
               )}

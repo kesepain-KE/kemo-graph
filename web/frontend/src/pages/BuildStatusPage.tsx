@@ -1,16 +1,21 @@
 import {
   Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Circle, Database,
   Eye, FileCode2, FileText, FolderSearch, LoaderCircle, Network, Pencil,
-  RefreshCw, RotateCcw, Save, Search, X, XCircle,
+  RotateCcw, Save, Search, X, XCircle,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { api } from "../api/api";
+import { useStore } from "../context/StoreContext";
+import { api, submissionError } from "../api/api";
 import { ErrorNotice, InfoNotice, LoadingState } from "../components/Feedback";
 import { MarkdownPreview } from "../components/MarkdownPreview";
+import { CountUp } from "../components/MetricMotion";
+import { RefreshButton } from "../components/RefreshButton";
+import { SelectionPill } from "../components/SelectionPill";
 import { useRuntimeTasks } from "../context/RuntimeTasksContext";
 import { BUILD_STATUS_LABELS, type BuildFilter, type BuildStatus } from "../lib/buildStatus";
 import type { DocumentBuild, DocumentListSummary, DocumentRecord, Pagination, ProcessedDocument } from "../types/api";
+import { manualRefresh } from "../utils/refreshFeedback";
 import "../styles/build-status.css";
 
 const PAGE_SIZE = 6;
@@ -29,7 +34,7 @@ function PipelineSteps({ label, build, contentHash, status }: { label: string; b
       {build.steps.map((step) => <li className={`is-${step.status}`} key={step.step} title={step.started_at ? `开始于 ${formatTime(step.started_at)}` : undefined}>
         {step.status === "completed" ? <CheckCircle2 size={13} /> : step.status === "failed" ? <XCircle size={13} /> : <LoaderCircle size={13} className="spin" />}
         <span>{step.label}</span>
-        <span className="sr-only">{step.status === "completed" ? "成功" : step.status === "failed" ? "失败" : "进行中"}</span>
+        <span className="sr-only">{step.status === "completed" ? "成功" : step.status === "failed" ? "失败" : "记录处理中"}</span>
       </li>)}
     </ol> : <p className="build-pipeline__empty">暂无步骤记录</p>}
     {failed && <p className="build-step-error"><strong>中断于「{failed.label}」</strong><span>{failed.error || "构建失败，未返回错误详情"}</span></p>}
@@ -40,6 +45,7 @@ export function BuildDocumentCard({ item, selected, expanded, disabled, onOpen, 
   item: DocumentRecord; selected: boolean; expanded: boolean; disabled: boolean;
   onOpen: () => void; onRebuild: () => void;
 }) {
+  const { portable, link } = useStore();
   return <article className={`build-document-card ${selected ? "is-selected" : ""}`}>
     <button className="build-document-card__heading" type="button" aria-expanded={expanded}
       aria-controls={`build-steps-${item.source_id}`} onClick={onOpen}>
@@ -60,10 +66,10 @@ export function BuildDocumentCard({ item, selected, expanded, disabled, onOpen, 
         <PipelineSteps label="RAG" build={item.builds?.rag} contentHash={item.content_hash} status={item.rag_status} />
       </div>
       <div className="build-document-card__actions">
-        {item.source_path ? <Link className="button button--secondary" to={`/documents?source=${encodeURIComponent(item.source_id)}`}>
+        {portable ? <Link className="button button--secondary" to={link("/documents", { source: item.source_id })}>查看处理稿</Link> : item.source_path ? <Link className="button button--secondary" to={`/documents?source=${encodeURIComponent(item.source_id)}`}>
           <FolderSearch size={14} />定位原文件
         </Link> : <button className="button button--secondary" type="button" disabled title="没有原文件映射，请重新导入原始资料"><FolderSearch size={14} />原文件不可用</button>}
-        <button className="button button--secondary" type="button" disabled={disabled} onClick={onRebuild}><RotateCcw size={14} />重新构建此文件</button>
+        {!portable && <button className="button button--secondary" type="button" disabled={disabled} onClick={onRebuild}><RotateCcw size={14} />重新构建此文件</button>}
       </div>
     </div>}
   </article>;
@@ -73,6 +79,7 @@ function ProcessedDocumentPanel({ item, revision, onDirtyChange, onSaved, onRebu
   item: DocumentRecord; revision: number; onDirtyChange: (dirty: boolean) => void;
   onSaved: () => void; onRebuild: (sourceId: string) => Promise<void>;
 }) {
+  const { client, portable } = useStore();
   const [data, setData] = useState<ProcessedDocument | null>(null);
   const [draft, setDraft] = useState("");
   const [editing, setEditing] = useState(false);
@@ -94,7 +101,7 @@ function ProcessedDocumentPanel({ item, revision, onDirtyChange, onSaved, onRebu
     const controller = new AbortController();
     let active = true;
     setLoading(true); setError(null);
-    void api.getProcessedDocument(item.source_id, controller.signal).then((result) => {
+    void client.getProcessedDocument(item.source_id, controller.signal).then((result) => {
       if (active) { setData(result); setDraft(result.content); }
     }).catch((caught: unknown) => {
       if (active) setError(caught instanceof Error ? caught.message : "无法读取处理稿");
@@ -103,7 +110,7 @@ function ProcessedDocumentPanel({ item, revision, onDirtyChange, onSaved, onRebu
   }, [item.source_id, item.content_hash, revision, editing]);
 
   const save = async (rebuild: boolean) => {
-    if (!data) return;
+    if (!data || portable) return;
     setSaving(true); setError(null); setMessage(null);
     try {
       const saved = await api.updateProcessedDocument(item.source_id, draft, data.content_hash);
@@ -113,7 +120,7 @@ function ProcessedDocumentPanel({ item, revision, onDirtyChange, onSaved, onRebu
           await onRebuild(item.source_id);
           setMessage("处理稿已保存，重建任务已提交。原文件未修改。");
         } catch (caught) {
-          setError(`处理稿已保存，但重建未启动：${caught instanceof Error ? caught.message : "请求失败"}。可在文档卡片中重新构建。`);
+          setError(`处理稿已保存。重建：${submissionError(caught)}`);
         }
       } else {
         setMessage("处理稿已保存，未启动构建。原文件未修改。");
@@ -136,12 +143,13 @@ function ProcessedDocumentPanel({ item, revision, onDirtyChange, onSaved, onRebu
       </dl>
     </header>
     <div className="build-preview__toolbar">
-      <div className="build-preview__tabs" aria-label="处理稿显示模式">
+      <div className="build-preview__tabs pill-host pill-host--track" aria-label="处理稿显示模式">
+        <SelectionPill value={editing ? "edit" : "preview"} selector='button[aria-pressed="true"]' />
         <button type="button" aria-pressed={!editing} disabled={saving} onClick={() => {
           if (dirty && !window.confirm("放弃尚未保存的处理稿修改？")) return;
           setEditing(false); setDraft(data?.content ?? "");
         }}><Eye size={15} />预览</button>
-        <button type="button" aria-pressed={editing} disabled={!data || loading || saving} onClick={() => { setEditing(true); setMessage(null); }}><Pencil size={14} />编辑</button>
+        {!portable && <button type="button" aria-pressed={editing} disabled={!data || loading || saving} onClick={() => { setEditing(true); setMessage(null); }}><Pencil size={14} />编辑</button>}
       </div>
       {(saving || editing || loading && data) && <span>{saving ? "正在保存…" : editing ? dirty ? "有未保存修改" : "编辑中" : "正在读取…"}</span>}
     </div>
@@ -150,8 +158,8 @@ function ProcessedDocumentPanel({ item, revision, onDirtyChange, onSaved, onRebu
     <div className={`build-preview__content ${editing ? "is-editing" : ""}`} aria-busy={loading}>
       {loading && !data ? <LoadingState label="正在读取预处理 Markdown…" /> : editing ? <textarea
         aria-label="预处理 Markdown 编辑器" spellCheck={false} value={draft} disabled={saving}
-        onChange={(event) => setDraft(event.target.value)} /> : data?.content ? <MarkdownPreview content={data.content} /> :
-          <div className="build-empty"><FileCode2 size={30} strokeWidth={1.4} /><strong>{error ? "无法预览处理稿" : "处理稿内容为空"}</strong><span>{error ? "请检查对应文件后刷新。" : "可以切换编辑模式补充内容。"}</span></div>}
+        onChange={(event) => setDraft(event.target.value)} /> : data?.content ? portable ? <pre className="store-text">{data.content}</pre> : <MarkdownPreview content={data.content} /> :
+          <div className="build-empty"><FileCode2 size={30} strokeWidth={1.4} /><strong>{error ? "无法预览处理稿" : "处理稿内容为空"}</strong><span>{error ? "请检查对应文件后刷新。" : portable ? "" : "可以切换编辑模式补充内容。"}</span></div>}
     </div>
     {editing ? <footer className="build-editor-footer">
       <span>修改仅保存到处理目录</span>
@@ -164,6 +172,7 @@ function ProcessedDocumentPanel({ item, revision, onDirtyChange, onSaved, onRebu
 }
 
 export function BuildStatusPage() {
+  const { client, portable, id } = useStore();
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedSource = searchParams.get("source");
   const [documents, setDocuments] = useState<DocumentRecord[]>([]);
@@ -183,14 +192,16 @@ export function BuildStatusPage() {
   const [expandedId, setExpandedId] = useState("");
   const [dirty, setDirty] = useState(false);
   const [submitting, setSubmitting] = useState(false);
-  const { activeTasks, refreshServerTasks } = useRuntimeTasks();
-  const building = submitting || activeTasks.some((task) => ["ingest", "rebuild_all", "rebuild_knowledge_base", "organize_graph"].includes(task.kind));
+  const { sync, tasks, activeTasks, refreshServerTasks } = useRuntimeTasks();
+  const refreshWaiterRef = useRef<{ resolve: () => void; reject: (err: unknown) => void } | null>(null);
+  const builds = tasks.filter(task => task.serverJobId && ["ingest", "rebuild_all", "rebuild_knowledge_base", "organize_graph"].includes(task.kind));
+  const building = builds.some(task => activeTasks.includes(task));
   const refresh = () => setRevision((value) => value + 1);
 
   useEffect(() => {
     if (!requestedSource) return;
     const controller = new AbortController();
-    void api.getProcessedDocument(requestedSource, controller.signal).then((data) => {
+    void client.getProcessedDocument(requestedSource, controller.signal).then((data) => {
       if (controller.signal.aborted) return;
       setSelected(data); setQuery(sourcePath(data)); setPage(1);
     }).catch((caught: unknown) => {
@@ -199,16 +210,22 @@ export function BuildStatusPage() {
     return () => controller.abort();
   }, [requestedSource]);
 
+  useEffect(() => () => {
+    refreshWaiterRef.current = null;
+  }, []);
+
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
     const load = async () => {
       if (!active) return;
+      const waiter = refreshWaiterRef.current;
+      refreshWaiterRef.current = null;
       if (!document.hidden) {
         setLoading(true);
         try {
-          const response = await api.getDocuments(page, PAGE_SIZE, "active", controller.signal, {
+          const response = await client.getDocuments(page, PAGE_SIZE, "active", controller.signal, {
             search: query,
             graphStatus: graph === "all" ? undefined : graph,
             ragStatus: rag === "all" ? undefined : rag,
@@ -220,10 +237,16 @@ export function BuildStatusPage() {
             if (page > totalPages) setPage(totalPages);
             setSelected((current) => response.documents.find((item) => item.source_id === current?.source_id) ?? (dirty ? current : response.documents[0] ?? null));
             setUpdatedAt(new Date().toLocaleTimeString()); setError(null);
+            waiter?.resolve();
           }
         } catch (caught) {
-          if (active) setError(caught instanceof Error ? caught.message : "无法读取构建状态");
+          if (active) {
+            setError(caught instanceof Error ? caught.message : "无法读取构建状态");
+            waiter?.reject(caught);
+          }
         } finally { if (active) setLoading(false); }
+      } else {
+        waiter?.resolve();
       }
       if (active && autoRefresh) timer = setTimeout(() => void load(), 5000);
     };
@@ -232,17 +255,18 @@ export function BuildStatusPage() {
   }, [autoRefresh, revision, page, query, graph, rag, dirty]);
 
   const rebuildDocument = async (sourceId: string) => {
-    await api.rebuildDocument(sourceId);
-    await refreshServerTasks();
+    if (portable) return;
+    await refreshServerTasks(await api.rebuildDocument(sourceId));
     refresh();
   };
   const runBuild = async (sourceId?: string) => {
+    if (portable) return;
     setSubmitting(true); setError(null); setNotice(null);
     try {
       if (sourceId) await rebuildDocument(sourceId);
-      else { await api.retryFailedBuilds(); await refreshServerTasks(); refresh(); }
+      else { await refreshServerTasks(await api.retryFailedBuilds()); refresh(); }
       setNotice(sourceId ? "已提交此文件的图谱与 RAG 重建任务。" : "已提交失败项重建任务，仅重试失败的构建链路。");
-    } catch (caught) { setError(caught instanceof Error ? caught.message : "无法提交重建任务"); }
+    } catch (caught) { setError(submissionError(caught)); }
     finally { setSubmitting(false); }
   };
   const totalPages = Math.max(1, pagination.total_pages);
@@ -251,7 +275,14 @@ export function BuildStatusPage() {
 
   return <section className="build-status-page">
     <header className="build-overview">
-      <div className="build-overview__intro"><h1>构建状态</h1></div>
+      <div className="build-overview__intro"><h1>构建状态</h1>
+        <small role="status">{submitting ? "正在提交…" : sync === "pending" ? "正在核对任务记录…" :
+          sync === "offline" ? "任务同步失败，请核查运行记录" :
+          builds.length ? "最近构建 · " + ({
+            queued: "排队中", running: "记录运行中", completed: "已完成", failed: "失败",
+            interrupted: "服务中断", unknown: "待核查",
+          })[builds[0].status] : "近期无构建任务记录"}</small>
+      </div>
       <div className="build-overview__pipelines">
         {([{ key: "rag", title: "RAG", subtitle: "向量索引", icon: Database }, { key: "graph", title: "知识图谱", subtitle: "Graph", icon: Network }] as const).map(({ key, title, subtitle, icon: Icon }) => {
           const filter = key === "rag" ? rag : graph;
@@ -261,14 +292,28 @@ export function BuildStatusPage() {
             <div className="build-overview__counts">{Object.entries(BUILD_STATUS_LABELS).map(([status, label]) => <button
               className={`is-${status}`} type="button" key={status} aria-label={`筛选 ${title}：${label}`} aria-pressed={filter === status}
               onClick={() => { setFilter(filter === status ? "all" : status as BuildStatus); setPage(1); }}>
-              <strong>{summary ? summary[key][status as BuildStatus] : "—"}</strong><span>{label}</span>
+              <strong>{summary ? <CountUp value={summary[key][status as BuildStatus]} label={summary[key][status as BuildStatus].toLocaleString()} /> : "—"}</strong><span>{label}</span>
             </button>)}</div>
           </section>;
         })}
       </div>
       <div className="build-overview__actions">
-        <button className="button button--secondary" type="button" disabled={building || !hasFailures} onClick={() => void runBuild()} title="只重试失败的 Graph / RAG 链路"><RotateCcw size={15} />重新构建失败项</button>
-        <button className="button button--secondary" type="button" aria-label="刷新构建状态" title="刷新" disabled={loading} onClick={refresh}><RefreshCw size={15} className={loading ? "spin" : ""} />刷新构建状态</button>
+        {!portable && <button className="button button--secondary" type="button" disabled={submitting || building || !hasFailures} onClick={() => void runBuild()} title="只重试失败的 Graph / RAG 链路"><RotateCcw size={15} />重新构建失败项</button>}
+        <RefreshButton
+          className="button button--secondary"
+          aria-label="刷新构建状态"
+          title="刷新"
+          busy={loading}
+          disabled={loading}
+          onClick={() => {
+            void manualRefresh(
+              () => new Promise<void>((resolve, reject) => {
+                refreshWaiterRef.current = { resolve, reject };
+                refresh();
+              }),
+            );
+          }}
+        >刷新构建状态</RefreshButton>
       </div>
     </header>
     {error && <ErrorNotice message={error} />}
@@ -282,15 +327,15 @@ export function BuildStatusPage() {
             {rag !== "all" && <button type="button" onClick={() => { setRag("all"); setPage(1); }}>RAG · {BUILD_STATUS_LABELS[rag]}<X size={12} /></button>}
           </div>}
         </header>
-        <div className="build-status-list" aria-busy={loading}>
+        <div key={`${page}-${graph}-${rag}`} className="build-status-list" aria-busy={loading}>
           {loading && !updatedAt ? <LoadingState label="正在读取构建状态…" /> : null}
-          {!loading && !documents.length ? <div className="build-empty"><FileText size={30} strokeWidth={1.4} /><strong>{error ? "暂时无法读取状态" : "没有匹配的文档"}</strong><span>{error ? "请检查连接后刷新。" : "调整搜索条件，或在知识库添加资料。"}</span></div> : null}
+          {!loading && !documents.length ? <div className="build-empty"><FileText size={30} strokeWidth={1.4} /><strong>{error ? "暂时无法读取状态" : "没有匹配的文档"}</strong><span>{error ? "请检查连接后刷新。" : portable ? "当前库暂无匹配记录。" : "调整搜索条件，或在知识库添加资料。"}</span></div> : null}
           {documents.map((item) => <BuildDocumentCard key={item.source_id} item={item} selected={selected?.source_id === item.source_id}
-            expanded={expandedId === item.source_id} disabled={building || (dirty && selected?.source_id === item.source_id)}
+            expanded={expandedId === item.source_id} disabled={submitting || building || (dirty && selected?.source_id === item.source_id)}
             onOpen={() => {
               if (selected?.source_id !== item.source_id && dirty && !window.confirm("放弃尚未保存的处理稿修改并切换文档？")) return;
               setSelected(item); setExpandedId((current) => current === item.source_id ? "" : item.source_id);
-              if (requestedSource) setSearchParams({}, { replace: true });
+              if (requestedSource) setSearchParams(portable ? { store: id } : {}, { replace: true });
             }}
             onRebuild={() => void runBuild(item.source_id)} />)}
         </div>

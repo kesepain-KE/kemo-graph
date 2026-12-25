@@ -8,6 +8,8 @@ import {
   type CSSProperties,
 } from "react";
 import { createPortal } from "react-dom";
+import { useTransitionPresence } from "../hooks/useTransitionPresence";
+import { SelectionPill } from "./SelectionPill";
 
 // The panel is measured with a layout effect on the client; during SSR the
 // renderer has no layout, so fall back to useEffect to avoid a hydration warning.
@@ -89,10 +91,13 @@ export function ThemedDatePicker({
   placeholder = "选择日期",
 }: ThemedDatePickerProps) {
   const [open, setOpen] = useState(false);
+  const [edge, setEdge] = useState<"top-left" | "bottom-left">("top-left");
+  const [monthDir, setMonthDir] = useState<"none" | "prev" | "next">("none");
   const [position, setPosition] = useState<PanelPosition | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
+  const present = useTransitionPresence(open, panelRef, "opacity");
   const dayRefs = useRef(new Map<string, HTMLButtonElement>());
   const panelId = useId();
 
@@ -108,16 +113,19 @@ export function ThemedDatePicker({
   // so arrow keys, page keys and header buttons never diverge from the focus ring.
   const focusOn = (parts: DayParts) => {
     setFocusIso(toIso(parts));
-    setView((current) => (
-      current.year === parts.year && current.month === parts.month
-        ? current
-        : { year: parts.year, month: parts.month }
-    ));
+    setView((current) => {
+      if (current.year === parts.year && current.month === parts.month) return current;
+      const curNum = current.year * 12 + current.month;
+      const nextNum = parts.year * 12 + parts.month;
+      setMonthDir(nextNum > curNum ? "next" : "prev");
+      return { year: parts.year, month: parts.month };
+    });
   };
 
   const openPanel = () => {
     if (disabled) return;
     const base = parseIso(value) ?? utcToday();
+    setMonthDir("none");
     setFocusIso(toIso(base));
     setView({ year: base.year, month: base.month });
     setOpen(true);
@@ -135,6 +143,7 @@ export function ThemedDatePicker({
     const above = rect.top - viewportGap - panelGap;
     const opensUp = below < 356 && above > below;
     const available = Math.max(190, opensUp ? above : below);
+    setEdge(opensUp ? "bottom-left" : "top-left");
     setPosition({
       left,
       width,
@@ -146,10 +155,7 @@ export function ThemedDatePicker({
   };
 
   useIsoLayoutEffect(() => {
-    if (!open) {
-      setPosition(null);
-      return undefined;
-    }
+    if (!open) return undefined;
     updatePosition();
     window.addEventListener("resize", updatePosition);
     window.addEventListener("scroll", updatePosition, true);
@@ -263,13 +269,16 @@ export function ThemedDatePicker({
         <span>{triggerText}</span>
         <CalendarDays size={15} />
       </button>
-      {open && position ? createPortal(
+      {present && position ? createPortal(
         <div
           id={panelId}
           ref={panelRef}
           className="themed-date__panel"
           role="dialog"
           aria-label={ariaLabel}
+          data-popover={edge}
+          inert={open ? undefined : ""}
+          aria-hidden={!open}
           style={panelStyle}
           onKeyDown={onPanelKeyDown}
         >
@@ -307,30 +316,39 @@ export function ThemedDatePicker({
           <div className="themed-date__weekdays" aria-hidden="true">
             {WEEKDAYS.map((label) => <span key={label}>{label}</span>)}
           </div>
-          <div className="themed-date__grid" role="group" aria-label="日期">
-            {cells.map((cell) => (
-              <button
-                key={cell.iso}
-                ref={(node) => {
-                  if (node) dayRefs.current.set(cell.iso, node);
-                  else dayRefs.current.delete(cell.iso);
-                }}
-                type="button"
-                tabIndex={cell.iso === focusIso ? 0 : -1}
-                aria-current={cell.iso === value ? "date" : undefined}
-                aria-label={cell.iso}
-                className={[
-                  "themed-date__day",
-                  cell.inMonth ? "" : "is-outside",
-                  cell.iso === todayIso ? "is-today" : "",
-                  cell.iso === value ? "is-selected" : "",
-                ].filter(Boolean).join(" ")}
-                onClick={() => select(parseIso(cell.iso) ?? utcToday())}
-                onPointerEnter={() => setFocusIso(cell.iso)}
-              >
-                {cell.day}
-              </button>
-            ))}
+          <div className="themed-date__viewport">
+            <div
+              key={`${view.year}-${view.month}`}
+              className="themed-date__grid pill-host"
+              role="group"
+              aria-label="日期"
+              data-dir={monthDir === "none" ? undefined : monthDir}
+            >
+              <SelectionPill key={`${view.year}-${view.month}`} value={value} elastic selector=".themed-date__day.is-selected" />
+              {cells.map((cell) => (
+                <button
+                  key={cell.iso}
+                  ref={(node) => {
+                    if (node) dayRefs.current.set(cell.iso, node);
+                    else dayRefs.current.delete(cell.iso);
+                  }}
+                  type="button"
+                  tabIndex={cell.iso === focusIso ? 0 : -1}
+                  aria-current={cell.iso === value ? "date" : undefined}
+                  aria-label={cell.iso}
+                  className={[
+                    "themed-date__day",
+                    cell.inMonth ? "" : "is-outside",
+                    cell.iso === todayIso ? "is-today" : "",
+                    cell.iso === value ? "is-selected" : "",
+                  ].filter(Boolean).join(" ")}
+                  onClick={() => select(parseIso(cell.iso) ?? utcToday())}
+                  onPointerEnter={() => setFocusIso(cell.iso)}
+                >
+                  {cell.day}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="themed-date__footer">
             <button

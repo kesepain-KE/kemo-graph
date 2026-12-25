@@ -48,7 +48,7 @@ export function LibraryContextMenu({ x, y, groups, onClose, onShortcut }: {
     };
   }, [onClose]);
 
-  return createPortal(<div ref={menu} className="library-context-menu" role="menu"
+  return createPortal(<div ref={menu} className="library-context-menu" role="menu" data-popover="top-left"
     aria-label="文件操作" style={position} onContextMenu={(event) => event.preventDefault()}
     onKeyDown={(event) => {
       if (event.key === "Escape") {

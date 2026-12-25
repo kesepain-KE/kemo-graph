@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { api } from "./api";
+import { api, request } from "./api";
 
 function response<T>(data: T): Response {
   return new Response(JSON.stringify({ ok: true, data, error: null }), {
@@ -14,6 +14,41 @@ afterEach(() => {
 });
 
 describe("management API", () => {
+  it("does not send or report a timeout for an already cancelled request", async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const caller = new AbortController();
+    caller.abort();
+    await expect(request("/status", { signal: caller.signal })).rejects.toMatchObject({ name: "AbortError" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("propagates caller cancellation while reading a response body", async () => {
+    const caller = new AbortController();
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => ({
+      json: async () => {
+        caller.abort();
+        init.signal!.throwIfAborted();
+        return { ok: true, data: {} };
+      },
+    }));
+    await expect(request("/status", { signal: caller.signal })).rejects.toMatchObject({ name: "AbortError" });
+  });
+
+  it("still reports TIMEOUT when the request deadline expires", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal("fetch", (_url: string, init: RequestInit) => new Promise((_, reject) => {
+        init.signal!.addEventListener("abort", () => reject(init.signal!.reason));
+      }));
+      const pending = request("/status", { signal: new AbortController().signal, timeoutMs: 50 });
+      vi.advanceTimersByTime(50);
+      await expect(pending).rejects.toMatchObject({ code: "TIMEOUT", status: 0 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sends an optional progress UUID without changing query bodies", async () => {
     const fetchMock = vi
       .fn()

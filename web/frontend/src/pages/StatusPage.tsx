@@ -8,21 +8,24 @@ import {
   FileText,
   GitBranch,
   Network,
-  RefreshCw,
   ScrollText,
   TriangleAlert,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 
-import { api } from "../api/api";
+import { useStore } from "../context/StoreContext";
 import { ErrorNotice, LoadingState } from "../components/Feedback";
+import { CountUp } from "../components/MetricMotion";
 import { PageIntro } from "../components/PageIntro";
+import { RefreshButton } from "../components/RefreshButton";
 import { RuntimeLogPanel } from "../components/RuntimeLogPanel";
+import { SelectionPill } from "../components/SelectionPill";
 import { loadIngestHistory, type IngestHistoryItem } from "../lib/history";
 import type { StatusData } from "../types/api";
+import { manualRefresh } from "../utils/refreshFeedback";
 
 const HISTORY_PAGE_SIZE = 6;
-const sections = [
+const allSections = [
   { id: "status", label: "状态", description: "规模、健康与整理记录", icon: Activity },
   { id: "logs", label: "日志", description: "终端、查询与内部运行", icon: ScrollText },
 ] as const;
@@ -37,20 +40,24 @@ function formatTime(value: string): string {
 }
 
 export function StatusPage() {
+  const { portable, client } = useStore();
+  const sections = portable ? allSections.slice(0, 1) : allSections;
   const [activeSection, setActiveSection] = useState<"status" | "logs">("status");
   const [status, setStatus] = useState<StatusData | null>(null);
-  const [history, setHistory] = useState<IngestHistoryItem[]>(loadIngestHistory());
+  const [history, setHistory] = useState<IngestHistoryItem[]>(() => portable ? [] : loadIngestHistory());
   const [historyPage, setHistoryPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
+  const load = async (): Promise<boolean> => {
     setLoading(true);
     setError(null);
     try {
-      setStatus(await api.status());
+      setStatus(await client.status());
+      return true;
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : "无法读取状态");
+      return false;
     } finally {
       setLoading(false);
     }
@@ -58,6 +65,7 @@ export function StatusPage() {
 
   useEffect(() => {
     void load();
+    if (portable) return;
     const updateHistory = () => {
       setHistory(loadIngestHistory());
       setHistoryPage(1);
@@ -93,7 +101,8 @@ export function StatusPage() {
       <div className="status-layout">
         <aside className="status-nav card" aria-label="运行状态分类">
           <header><strong>运行监控</strong></header>
-          <div className="status-nav__list" role="tablist" aria-label="运行状态分类" aria-orientation="vertical">
+          <div className="status-nav__list pill-host" role="tablist" aria-label="运行状态分类" aria-orientation="vertical">
+            <SelectionPill value={activeSection} selector='[role="tab"][aria-selected="true"]' />
             {sections.map(({ id, label, description, icon: Icon }, index) => (
               <button type="button" role="tab" key={id} id={`status-tab-${id}`}
                 className="status-nav__item" aria-label={label} aria-selected={activeSection === id}
@@ -117,9 +126,17 @@ export function StatusPage() {
             aria-labelledby="status-tab-status" hidden={activeSection !== "status"} tabIndex={0}>
             <header className="status-panel__header">
               <div><h2>状态概览</h2></div>
-              <button type="button" className="button button--secondary" onClick={load} disabled={loading}>
-                <RefreshCw className={loading ? "spin" : ""} size={16} />刷新状态
-              </button>
+              <RefreshButton
+                className="button button--secondary"
+                iconSize={16}
+                busy={loading}
+                onClick={() => void manualRefresh(async () => {
+                  if (!(await load())) throw new Error("无法读取状态");
+                })}
+                disabled={loading}
+              >
+                刷新状态
+              </RefreshButton>
             </header>
             {error ? <ErrorNotice message={error} /> : null}
             {loading && !status ? <div className="card"><LoadingState label="正在检查服务…" /></div> : null}
@@ -128,7 +145,7 @@ export function StatusPage() {
                 {metrics.map(({ label, value, icon: Icon, note }) => (
                   <article className="status-metric" key={label}>
                     <div className="status-metric__label"><span>{label}</span><Icon size={17} aria-hidden="true" /></div>
-                    <strong>{value.toLocaleString()}</strong>
+                    <strong><CountUp value={value} label={value.toLocaleString()} /></strong>
                     {note && <small>{note}</small>}
                   </article>
                 ))}
@@ -163,7 +180,7 @@ export function StatusPage() {
                     </div>
                   </div>
                 </section>
-                <section className="status-history card" aria-labelledby="status-history-title">
+                {!portable && <section className="status-history card" aria-labelledby="status-history-title">
                   <header className="status-history__header">
                     <div><h2 id="status-history-title">最近整理</h2><p>本机记录</p></div>
                     <span>共 {history.length} 条</span>
@@ -175,7 +192,7 @@ export function StatusPage() {
                           <thead>
                             <tr><th scope="col">整理结果</th><th scope="col">时间</th><th scope="col">处理文档</th><th scope="col">图谱更新</th><th scope="col">RAG 更新</th><th scope="col">失败</th></tr>
                           </thead>
-                          <tbody>
+                          <tbody key={historyPage}>
                             {visibleHistory.map((item) => (
                               <tr key={item.id}>
                                 <td className="status-history__result">
@@ -213,13 +230,13 @@ export function StatusPage() {
                       </nav>
                     </>
                   ) : <div className="empty-compact"><Clock3 size={25} /><strong>暂无本地记录</strong></div>}
-                </section>
+                </section>}
               </div>
             </div> : null}
           </section>
           <section className="status-panel status-panel--logs" role="tabpanel" id="status-panel-logs"
             aria-labelledby="status-tab-logs" hidden={activeSection !== "logs"} tabIndex={0}>
-            <RuntimeLogPanel active={activeSection === "logs"} />
+            {!portable && <RuntimeLogPanel active={activeSection === "logs"} />}
           </section>
         </div>
       </div>

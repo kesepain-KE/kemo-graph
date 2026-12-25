@@ -58,17 +58,25 @@ export class ApiClientError extends Error {
   }
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export function submissionError(error: unknown): string {
+  if (error instanceof ApiClientError && (error.status === 0 || error.status >= 500 || error.code === "INVALID_RESPONSE")) {
+    return "未确认提交结果，服务端可能仍在执行。请先查看运行记录，不要重复提交。";
+  }
+  return error instanceof Error ? error.message : "无法确认提交结果，请先核查任务状态。";
+}
+
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: callerSignal, ...init } = options;
+  callerSignal?.throwIfAborted();
   const controller = new AbortController();
   const abortFromCaller = () => controller.abort(callerSignal?.reason);
-  if (callerSignal?.aborted) abortFromCaller();
-  else callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
+  callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
   const timeout = timeoutMs === null
     ? null
     : globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
-  let response: Response;
+  let response: Response | undefined;
+  let envelope: ApiEnvelope<T>;
   try {
     response = await fetch(`${API_BASE}${path}`, {
       ...init,
@@ -81,9 +89,18 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
         ...init.headers,
       },
     });
-  } catch (caught) {
+    envelope = (await response.json()) as ApiEnvelope<T>;
+  } catch {
+    callerSignal?.throwIfAborted();
     if (controller.signal.aborted) {
       throw new ApiClientError("请求超时，请稍后重试。", "TIMEOUT", 0);
+    }
+    if (response) {
+      throw new ApiClientError(
+        `后端返回了非 JSON 响应（HTTP ${response.status}）`,
+        "INVALID_RESPONSE",
+        response.status,
+      );
     }
     throw new ApiClientError(
       "无法连接后端服务，请确认 kemo-graph 已启动。",
@@ -95,16 +112,7 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     callerSignal?.removeEventListener("abort", abortFromCaller);
   }
 
-  let envelope: ApiEnvelope<T>;
-  try {
-    envelope = (await response.json()) as ApiEnvelope<T>;
-  } catch {
-    throw new ApiClientError(
-      `后端返回了非 JSON 响应（HTTP ${response.status}）`,
-      "INVALID_RESPONSE",
-      response.status,
-    );
-  }
+  callerSignal?.throwIfAborted();
   if (!response.ok || !envelope.ok) {
     const error = envelope.ok ? null : envelope.error;
     throw new ApiClientError(
@@ -116,8 +124,102 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   return envelope.data;
 }
 
+type Transport = typeof request;
+
+export function readEndpoints(request: Transport) {
+  return {
+    status: () => request<StatusData>("/status", { timeoutMs: 5_000 }),
+    graphVisualizationMeta: () =>
+      request<GraphVisualizationMetaData>("/graph/visualization/meta"),
+    searchGraphNodes: (query: string, offset = 0, signal?: AbortSignal) =>
+      request<GraphNodeSearchData>(`/graph/search?${new URLSearchParams({ query, offset: String(offset), limit: "20" })}`, { signal }),
+    getNode: (nodeId: string, signal?: AbortSignal) =>
+      request<GraphNodeDetails>(`/nodes/${encodeURIComponent(nodeId)}`, { signal }),
+    graphVisualizationNodes: (
+      page = 1,
+      pageSize = 1000,
+      expectedRevision?: string,
+    ) => {
+      const parameters = new URLSearchParams({
+        page: String(page),
+        page_size: String(pageSize),
+      });
+      if (expectedRevision) parameters.set("expected_revision", expectedRevision);
+      return request<GraphVisualizationNodesData>(
+        `/graph/visualization/nodes?${parameters.toString()}`,
+      );
+    },
+    graphVisualizationEdges: (
+      page = 1,
+      pageSize = 2000,
+      expectedRevision?: string,
+    ) => {
+      const parameters = new URLSearchParams({
+        page: String(page),
+        page_size: String(pageSize),
+      });
+      if (expectedRevision) parameters.set("expected_revision", expectedRevision);
+      return request<GraphVisualizationEdgesData>(
+        `/graph/visualization/edges?${parameters.toString()}`,
+      );
+    },
+    graphNeighborhood: (
+      nodeId: string,
+      options: {
+        depth?: number;
+        direction?: "forward" | "backward" | "both";
+        limit?: number;
+        edgeLimit?: number;
+        expectedRevision?: string;
+      } = {},
+    ) => {
+      const parameters = new URLSearchParams();
+      if (options.depth !== undefined) parameters.set("depth", String(options.depth));
+      if (options.direction) parameters.set("direction", options.direction);
+      if (options.limit !== undefined) parameters.set("limit", String(options.limit));
+      if (options.edgeLimit !== undefined) {
+        parameters.set("edge_limit", String(options.edgeLimit));
+      }
+      if (options.expectedRevision) {
+        parameters.set("expected_revision", options.expectedRevision);
+      }
+      const query = parameters.size ? `?${parameters.toString()}` : "";
+      return request<GraphNeighborhoodData>(
+        `/graph/neighborhood/${encodeURIComponent(nodeId)}${query}`,
+      );
+    },
+    getDocuments: (
+      page = 1,
+      pageSize = 20,
+      status?: "active" | "pending" | "all",
+      signal?: AbortSignal,
+      options?: {
+        directory?: string;
+        search?: string;
+        graphStatus?: string;
+        ragStatus?: string;
+        includeSummary?: boolean;
+      },
+    ) => {
+      const parameters = new URLSearchParams();
+      if (page !== 1) parameters.set("page", String(page));
+      if (pageSize !== 20) parameters.set("page_size", String(pageSize));
+      if (status) parameters.set("status", status);
+      if (options?.directory !== undefined) parameters.set("directory", options.directory);
+      if (options?.search) parameters.set("search", options.search);
+      if (options?.graphStatus && options.graphStatus !== "all") parameters.set("graph_status", options.graphStatus);
+      if (options?.ragStatus && options.ragStatus !== "all") parameters.set("rag_status", options.ragStatus);
+      if (options?.includeSummary) parameters.set("include_summary", "true");
+      const query = parameters.size ? `?${parameters.toString()}` : "";
+      return request<DocumentListData>(`/documents${query}`, { signal });
+    },
+    getProcessedDocument: (sourceId: string, signal?: AbortSignal) =>
+      request<ProcessedDocument>(`/documents/${encodeURIComponent(sourceId)}/processed`, { signal }),
+  };
+}
+
 export const api = {
-  status: () => request<StatusData>("/status", { timeoutMs: 5_000 }),
+  ...readEndpoints(request),
   getUpdateStatus: () =>
     request<UpdateStatusData>("/update/status", { timeoutMs: 5_000 }),
   checkUpdate: () =>
@@ -165,8 +267,8 @@ export const api = {
     request<MaintenanceJob>("/maintenance/rebuild-knowledge-base", { method: "POST" }),
   rebuildAll: () =>
     request<MaintenanceJob>("/maintenance/rebuild-all", { method: "POST" }),
-  getJobs: (limit = 100) =>
-    request<MaintenanceJobListData>(`/jobs?limit=${limit}`, { timeoutMs: 5_000 }),
+  getJobs: (limit = 100, signal?: AbortSignal) =>
+    request<MaintenanceJobListData>(`/jobs?limit=${limit}`, { signal, timeoutMs: 5_000 }),
   getJob: (jobId: string) =>
     request<MaintenanceJob>(`/jobs/${encodeURIComponent(jobId)}`, { timeoutMs: 5_000 }),
   queryGraph: (
@@ -271,71 +373,12 @@ export const api = {
       : `?nodes_page=${nodesPage}&nodes_page_size=${nodesPageSize}`;
     return request<FullGraphData>(`/graph${query}`);
   },
-  graphVisualizationMeta: () =>
-    request<GraphVisualizationMetaData>("/graph/visualization/meta"),
-  searchGraphNodes: (query: string, offset = 0, signal?: AbortSignal) =>
-    request<GraphNodeSearchData>(`/graph/search?${new URLSearchParams({ query, offset: String(offset), limit: "20" })}`, { signal }),
-  getNode: (nodeId: string, signal?: AbortSignal) =>
-    request<GraphNodeDetails>(`/nodes/${encodeURIComponent(nodeId)}`, { signal }),
   updateNodeSummary: (nodeId: string, summary: string, expectedSummary: string) =>
     request<GraphNodeDetails>(`/nodes/${encodeURIComponent(nodeId)}`, {
       method: "PATCH", body: JSON.stringify({ summary, expected_summary: expectedSummary }),
     }),
   deleteNode: (nodeId: string) =>
     request<{ deleted_node_id: string }>(`/nodes/${encodeURIComponent(nodeId)}`, { method: "DELETE" }),
-  graphVisualizationNodes: (
-    page = 1,
-    pageSize = 1000,
-    expectedRevision?: string,
-  ) => {
-    const parameters = new URLSearchParams({
-      page: String(page),
-      page_size: String(pageSize),
-    });
-    if (expectedRevision) parameters.set("expected_revision", expectedRevision);
-    return request<GraphVisualizationNodesData>(
-      `/graph/visualization/nodes?${parameters.toString()}`,
-    );
-  },
-  graphVisualizationEdges: (
-    page = 1,
-    pageSize = 2000,
-    expectedRevision?: string,
-  ) => {
-    const parameters = new URLSearchParams({
-      page: String(page),
-      page_size: String(pageSize),
-    });
-    if (expectedRevision) parameters.set("expected_revision", expectedRevision);
-    return request<GraphVisualizationEdgesData>(
-      `/graph/visualization/edges?${parameters.toString()}`,
-    );
-  },
-  graphNeighborhood: (
-    nodeId: string,
-    options: {
-      depth?: number;
-      direction?: "forward" | "backward" | "both";
-      limit?: number;
-      edgeLimit?: number;
-      expectedRevision?: string;
-    } = {},
-  ) => {
-    const parameters = new URLSearchParams();
-    if (options.depth !== undefined) parameters.set("depth", String(options.depth));
-    if (options.direction) parameters.set("direction", options.direction);
-    if (options.limit !== undefined) parameters.set("limit", String(options.limit));
-    if (options.edgeLimit !== undefined) {
-      parameters.set("edge_limit", String(options.edgeLimit));
-    }
-    if (options.expectedRevision) {
-      parameters.set("expected_revision", options.expectedRevision);
-    }
-    const query = parameters.size ? `?${parameters.toString()}` : "";
-    return request<GraphNeighborhoodData>(
-      `/graph/neighborhood/${encodeURIComponent(nodeId)}${query}`,
-    );
-  },
   deleteDocument: (sourceId: string) =>
     request<DeleteDocumentData>(`/documents/${encodeURIComponent(sourceId)}`, {
       method: "DELETE",
@@ -364,37 +407,10 @@ export const api = {
     `${API_BASE}/library/original?${new URLSearchParams({ path, download: String(download) })}`,
   sourceLocation: (sourceId: string) =>
     request<{ path: string }>(`/documents/${encodeURIComponent(sourceId)}/source`),
-  getDocuments: (
-    page = 1,
-    pageSize = 20,
-    status?: "active" | "pending" | "all",
-    signal?: AbortSignal,
-    options?: {
-      directory?: string;
-      search?: string;
-      graphStatus?: string;
-      ragStatus?: string;
-      includeSummary?: boolean;
-    },
-  ) => {
-    const parameters = new URLSearchParams();
-    if (page !== 1) parameters.set("page", String(page));
-    if (pageSize !== 20) parameters.set("page_size", String(pageSize));
-    if (status) parameters.set("status", status);
-    if (options?.directory !== undefined) parameters.set("directory", options.directory);
-    if (options?.search) parameters.set("search", options.search);
-    if (options?.graphStatus && options.graphStatus !== "all") parameters.set("graph_status", options.graphStatus);
-    if (options?.ragStatus && options.ragStatus !== "all") parameters.set("rag_status", options.ragStatus);
-    if (options?.includeSummary) parameters.set("include_summary", "true");
-    const query = parameters.size ? `?${parameters.toString()}` : "";
-    return request<DocumentListData>(`/documents${query}`, { signal });
-  },
   getDocumentContent: (sourceId: string) =>
     request<DocumentContentData>(
       `/documents/${encodeURIComponent(sourceId)}/content`,
     ),
-  getProcessedDocument: (sourceId: string, signal?: AbortSignal) =>
-    request<ProcessedDocument>(`/documents/${encodeURIComponent(sourceId)}/processed`, { signal }),
   updateProcessedDocument: (sourceId: string, content: string, expectedContentHash: string) =>
     request<ProcessedDocument & { changed: boolean }>(`/documents/${encodeURIComponent(sourceId)}/processed`, {
       method: "PUT",

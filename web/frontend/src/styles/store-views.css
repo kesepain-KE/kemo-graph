@@ -1,0 +1,19 @@
+.store-select, .store-page input:not([type="checkbox"]) {
+  font: inherit; font-size: 13px; color: var(--text); background: var(--surface);
+  border: 1px solid var(--line); border-radius: var(--radius-sm); padding: 7px 10px;
+}
+.store-select { max-width: min(24vw, 235px); cursor: pointer; text-overflow: ellipsis; }
+.store-page { padding: 22px; line-height: 1.65; overflow-wrap: anywhere; }
+.store-page :is(header, form, nav), .store-row {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 9px 0;
+}
+.store-page form { margin-bottom: 12px; }
+.store-page label { display: flex; align-items: center; gap: 6px; font-size: 13px; }
+.store-page :is(p, small) { color: var(--muted-strong); }
+.store-page a[aria-current="true"] { background: var(--accent-soft); }
+.store-page a:hover { text-decoration: underline; }
+.store-page article, .store-row { border-top: 1px solid var(--line); padding-block: 12px; }
+.store-page pre, .store-text { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; line-height: 1.75; }
+.store-page pre { padding: 16px; background: var(--surface-soft); border-radius: var(--radius-sm); }
+.build-overview__intro small { color: var(--muted-strong); font-size: 12px; }
+.build-overview__counts .is-processing span { white-space: normal; }

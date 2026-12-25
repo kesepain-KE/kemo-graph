@@ -1,6 +1,8 @@
-import { Check, ChevronDown, RefreshCw, Search } from "lucide-react";
+import { ChevronDown, Search } from "lucide-react";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import { createPortal } from "react-dom";
+import { useTransitionPresence } from "../hooks/useTransitionPresence";
+import { RefreshButton } from "./RefreshButton";
 
 import type { GatewayModel, ModelTask } from "../types/api";
 
@@ -19,11 +21,13 @@ export function ModelPicker({ label, task, value, models, loading, error, onChan
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const [edge, setEdge] = useState<"top-right" | "bottom-right">("top-right");
   const [position, setPosition] = useState<CSSProperties | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const present = useTransitionPresence(open, menuRef, "opacity");
   const menuId = useId();
   const listboxId = `${menuId}-list`;
   const positioned = position !== null;
@@ -59,6 +63,7 @@ export function ModelPicker({ label, task, value, models, loading, error, onChan
       const below = window.innerHeight - rect.bottom - gap - 8;
       const above = rect.top - gap - 8;
       const opensUp = below < 300 && above > below;
+      setEdge(opensUp ? "bottom-right" : "top-right");
       setPosition({
         width,
         left: Math.max(gap, Math.min(rect.right - width, window.innerWidth - width - gap)),
@@ -137,27 +142,30 @@ export function ModelPicker({ label, task, value, models, loading, error, onChan
       >
         选择模型<ChevronDown size={14} />
       </button>
-      {open && position ? createPortal(
+      {present && position ? createPortal(
         <div
           ref={menuRef}
           id={menuId}
           className="model-picker__menu"
           role="dialog"
           aria-label={`${label}选择`}
+          data-popover={edge}
+          inert={open ? undefined : ""}
+          aria-hidden={!open}
           style={position}
           onKeyDown={onMenuKeyDown}
         >
           <header className="model-picker__header">
             <div><strong>{label}</strong></div>
             <span>{availableModels.length} 个可用</span>
-            <button
-              type="button"
+            <RefreshButton
               className="model-picker__refresh"
               aria-label="刷新模型列表"
               title="重新读取上游可用模型"
+              busy={loading}
               disabled={loading || !onRefresh}
               onClick={onRefresh}
-            ><RefreshCw size={15} className={loading ? "spin" : ""} /></button>
+            />
           </header>
           <div className="model-picker__search">
             <Search size={17} />
@@ -192,7 +200,9 @@ export function ModelPicker({ label, task, value, models, loading, error, onChan
                 onClick={() => choose(model)}
               >
                 <span><strong>{model.id}</strong><small>{model.provider_id}</small></span>
-                {model.id === value ? <Check size={16} /> : null}
+                <svg className="select-check" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m5 12.5 4.5 4.5L19 7.5" />
+                </svg>
               </button>
             )) : null}
             {!loading && !error && !filteredModels.length ? (

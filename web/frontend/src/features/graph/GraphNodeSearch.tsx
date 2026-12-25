@@ -1,6 +1,6 @@
 import { ChevronLeft, ChevronRight, LoaderCircle, Search, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
-import { api } from "../../api/api";
+import { useStore } from "../../context/StoreContext";
 import type { GraphNodeSearchData } from "../../types/api";
 
 type Props = {
@@ -12,6 +12,7 @@ type Props = {
 };
 
 export function GraphNodeSearch({ query, revision, onQueryChange, onResults, onSelect }: Props) {
+  const { client } = useStore();
   const [data, setData] = useState<GraphNodeSearchData | null>(null);
   const [offset, setOffset] = useState(0);
   const [loading, setLoading] = useState(false);
@@ -29,7 +30,7 @@ export function GraphNodeSearch({ query, revision, onQueryChange, onResults, onS
     if (!query.trim()) { setLoading(false); return; }
     setLoading(true);
     const timer = window.setTimeout(() => {
-      void api.searchGraphNodes(query, offset, controller.signal).then((result) => {
+      void client.searchGraphNodes(query, offset, controller.signal).then((result) => {
         if (controller.signal.aborted) return;
         setData(result); setLoading(false);
         resultsRef.current(result.nodes.map((node) => node.node_id));
@@ -39,7 +40,7 @@ export function GraphNodeSearch({ query, revision, onQueryChange, onResults, onS
       });
     }, 250);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [query, offset, revision]);
+  }, [client, query, offset, revision]);
 
   useEffect(() => {
     const closeOutside = (event: PointerEvent) => {

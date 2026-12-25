@@ -278,7 +278,7 @@ function sanitizePreferences(value: unknown): GraphPreferences {
   };
 }
 
-function cloneDefaults(): GraphPreferences {
+export function cloneDefaults(): GraphPreferences {
   return {
     ...DEFAULT_GRAPH_PREFERENCES,
     view: { ...DEFAULT_GRAPH_PREFERENCES.view },

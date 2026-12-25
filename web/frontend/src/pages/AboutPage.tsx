@@ -3,6 +3,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { version } from "../../package.json";
 import { PageIntro } from "../components/PageIntro";
 import { ErrorNotice, LoadingState } from "../components/Feedback";
+import { SelectionPill } from "../components/SelectionPill";
 import type { LicenseEntry, LicenseInventory } from "../types/licenses";
 
 const repository = "https://github.com/kesepain-KE/kemo-graph";
@@ -148,7 +149,8 @@ export function AboutPage() {
     <div className="status-layout">
       <aside className="status-nav card" aria-label="关于分类">
         <header><strong>项目信息</strong></header>
-        <div className="status-nav__list" role="tablist" aria-label="关于分类" aria-orientation="vertical">
+        <div className="status-nav__list pill-host" role="tablist" aria-label="关于分类" aria-orientation="vertical">
+          <SelectionPill value={active} selector='[role="tab"][aria-selected="true"]' />
           {sections.map(({ id, label, description, icon: Icon }, i) => <button type="button" role="tab" key={id} id={`about-tab-${id}`}
             className="status-nav__item" aria-label={label} aria-selected={active === id} aria-controls={`about-panel-${id}`} tabIndex={active === id ? 0 : -1}
             onClick={() => setActive(id)} onKeyDown={(event) => {

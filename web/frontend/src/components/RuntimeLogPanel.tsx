@@ -1,7 +1,10 @@
-import { Activity, FileSearch, RefreshCw, Terminal } from "lucide-react";
+import { Activity, FileSearch, Terminal } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "../api/api";
+import { RefreshButton } from "./RefreshButton";
+import { SelectionPill } from "./SelectionPill";
 import { ThemedDatePicker } from "./ThemedDatePicker";
+import { manualRefresh } from "../utils/refreshFeedback";
 import type { LogCategory, RuntimeLogs } from "../types/api";
 
 const tabs = [
@@ -21,6 +24,10 @@ export function RuntimeLogPanel({ active = true }: { active?: boolean }) {
   const [refresh, setRefresh] = useState(0);
   const [updatedAt, setUpdatedAt] = useState<string | null>(null);
   const viewport = useRef<HTMLDivElement>(null);
+  const refreshWaiterRef = useRef<{ resolve: () => void; reject: (err: unknown) => void } | null>(null);
+  useEffect(() => () => {
+    refreshWaiterRef.current = null;
+  }, []);
   useEffect(() => {
     if (!active || !date) { setLoading(false); return; }
     let current = true;
@@ -28,20 +35,36 @@ export function RuntimeLogPanel({ active = true }: { active?: boolean }) {
     const controller = new AbortController();
     const load = async () => {
       if (!current || !date) return;
+      const waiter = refreshWaiterRef.current;
+      refreshWaiterRef.current = null;
       // Refresh after completion, not with overlapping interval requests.
       if (!document.hidden) {
         setLoading(true);
         try {
           const next = await api.getSystemLogs(category, date, controller.signal);
-          if (current) { setData(next); setError(null); setUpdatedAt(new Date().toLocaleTimeString()); }
+          if (current) {
+            setData(next);
+            setError(null);
+            setUpdatedAt(new Date().toLocaleTimeString());
+            waiter?.resolve();
+          }
         } catch (caught) {
-          if (current) setError(caught instanceof Error ? caught.message : "无法读取日志");
+          if (current) {
+            setError(caught instanceof Error ? caught.message : "无法读取日志");
+            waiter?.reject(caught);
+          }
         } finally { if (current) setLoading(false); }
+      } else {
+        waiter?.resolve();
       }
       if (current && autoRefresh) timer = setTimeout(() => void load(), 5000);
     };
     void load();
-    return () => { current = false; controller.abort(); clearTimeout(timer); };
+    return () => {
+      current = false;
+      controller.abort();
+      clearTimeout(timer);
+    };
   }, [active, category, date, autoRefresh, refresh]);
   const visibleData = data?.category === category && data?.date === date ? data : null;
   useEffect(() => {
@@ -55,10 +78,23 @@ export function RuntimeLogPanel({ active = true }: { active?: boolean }) {
         <label>日期（UTC）<ThemedDatePicker ariaLabel="日志日期（UTC）" value={date} onChange={(next) => { setDate(next); setError(null); setFollow(true); }} /></label>
         <label><input type="checkbox" checked={autoRefresh} onChange={(event) => setAutoRefresh(event.target.checked)} />自动刷新</label>
         <label><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} />跟随最新</label>
-        <button className="button button--secondary" type="button" disabled={loading || !date} onClick={() => setRefresh((value) => value + 1)}><RefreshCw size={15} className={loading ? "spin" : ""} />刷新日志</button>
+        <RefreshButton
+          className="button button--secondary"
+          busy={loading}
+          disabled={loading || !date}
+          onClick={() => {
+            void manualRefresh(
+              () => new Promise<void>((resolve, reject) => {
+                refreshWaiterRef.current = { resolve, reject };
+                setRefresh((value) => value + 1);
+              }),
+            );
+          }}
+        >刷新日志</RefreshButton>
       </div>
     </header>
-    <div className="runtime-log-tabs" role="tablist" aria-label="日志类型">
+    <div className="runtime-log-tabs pill-host pill-host--underline" role="tablist" aria-label="日志类型">
+      <SelectionPill value={category} selector='button[aria-selected="true"]' />
       {tabs.map(({ value, label, icon: Icon, hint }, index) => <button type="button" role="tab" key={value} title={hint} id={`runtime-log-tab-${value}`} aria-selected={category === value} tabIndex={category === value ? 0 : -1} aria-controls="runtime-log-content"
         onKeyDown={(event) => {
           if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;

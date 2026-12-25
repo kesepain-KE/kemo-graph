@@ -1,6 +1,7 @@
 import { Check, ExternalLink, FileCode2, FileText, GitFork, Network, Pencil, Tag, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link } from "react-router-dom";
+import { useStore } from "../../context/StoreContext";
 import { api } from "../../api/api";
 import { ErrorNotice, LoadingState } from "../../components/Feedback";
 import { MarkdownPreview } from "../../components/MarkdownPreview";
@@ -26,6 +27,7 @@ export function GraphDetails(props: GraphDetailsProps) {
 }
 
 function NodeDetails({ selected, paths, directRelationCount, isCore, sourceLabels, onSelect, onChanged, onDirtyChange }: GraphDetailsProps & { selected: GraphVisualizationNode }) {
+  const { client, portable, link } = useStore();
   const [detail, setDetail] = useState<GraphNodeDetails | null>(null);
   const [draft, setDraft] = useState(selected.summary);
   const [editing, setEditing] = useState(false);
@@ -37,19 +39,19 @@ function NodeDetails({ selected, paths, directRelationCount, isCore, sourceLabel
   const dirty = editing && draft !== summary;
   const sources = detail?.sources ?? [];
   const activeSource = sources.find((source) => source.source_id === sourceId) ?? sources[0];
-  const hasOriginal = activeSource?.source_path && activeSource.exists_status === "active";
+  const hasOriginal = !portable && activeSource?.source_path && activeSource.exists_status === "active";
   const originalLink = hasOriginal ? `/documents?source=${encodeURIComponent(activeSource.source_id)}` : null;
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true); setError(null);
-    void api.getNode(selected.node_id, controller.signal).then((data) => {
+    void client.getNode(selected.node_id, controller.signal).then((data) => {
       if (!controller.signal.aborted) { setDetail(data); setLoading(false); }
     }).catch((caught: unknown) => {
       if (!controller.signal.aborted) { setError(caught instanceof Error ? caught.message : "无法读取节点详情"); setLoading(false); }
     });
     return () => controller.abort();
-  }, [selected.node_id, selected.updated_at]);
+  }, [client, selected.node_id, selected.updated_at]);
   useEffect(() => { onDirtyChange(dirty); return () => onDirtyChange(false); }, [dirty, onDirtyChange]);
   useEffect(() => {
     if (!dirty) return;
@@ -59,6 +61,7 @@ function NodeDetails({ selected, paths, directRelationCount, isCore, sourceLabel
   }, [dirty]);
 
   const save = async () => {
+    if (portable) return;
     setSaving(true); setError(null);
     try {
       const updated = await api.updateNodeSummary(selected.node_id, draft, summary);
@@ -68,6 +71,7 @@ function NodeDetails({ selected, paths, directRelationCount, isCore, sourceLabel
     finally { setSaving(false); }
   };
   const remove = async () => {
+    if (portable) return;
     if (!window.confirm(`删除节点「${selected.keyword}」及其关联关系？仅关联此节点的文档及其索引也将永久删除，此操作不可恢复。`)) return;
     setSaving(true); setError(null);
     try { await api.deleteNode(selected.node_id); onDirtyChange(false); await onChanged(); }
@@ -82,24 +86,24 @@ function NodeDetails({ selected, paths, directRelationCount, isCore, sourceLabel
       <div><span className="graph-node-sheet__label">节点详情</span><h2>{selected.keyword}</h2></div>
       <div className="graph-node-sheet__heading-actions">
         <span className="node-type-chip">{isCore ? "核心概念" : selected.group_ids.length ? "群组成员" : "一般概念"}</span>
-        {originalLink ? <Link to={originalLink}><ExternalLink size={12} />打开相关文件</Link> : <span className="field-hint">暂无原文件映射</span>}
+        {portable ? <small>只读</small> : originalLink ? <Link to={originalLink}><ExternalLink size={12} />打开相关文件</Link> : <span className="field-hint">暂无原文件映射</span>}
       </div>
     </header>
     {error && <ErrorNotice message={error} />}
     <section className="graph-node-summary" aria-label="节点摘要">
       <div className="graph-node-summary__toolbar">
         <strong>摘要</strong>
-        <div role="group" aria-label="摘要显示模式">
+        {!portable && <div role="group" aria-label="摘要显示模式">
           <button type="button" aria-pressed={!editing} disabled={saving} onClick={() => {
             if (dirty && !window.confirm("放弃尚未保存的摘要修改？")) return;
             setEditing(false);
           }}>预览</button>
           <button type="button" aria-pressed={editing} disabled={loading || saving} onClick={() => { if (!editing) setDraft(summary); setEditing(true); }}><Pencil size={12} />编辑</button>
-        </div>
+        </div>}
       </div>
       <div className={`graph-node-summary__body ${editing ? "is-editing" : ""}`}>
         {editing ? <textarea aria-label="节点摘要编辑器" value={draft} maxLength={200000} disabled={saving} onChange={(event) => setDraft(event.target.value)} /> :
-          summary ? <MarkdownPreview content={summary} /> : <p className="field-hint">暂无摘要</p>}
+          summary ? portable ? <pre className="store-text">{summary}</pre> : <MarkdownPreview content={summary} /> : <p className="field-hint">暂无摘要</p>}
       </div>
       {editing && <footer><span>{dirty ? "有未保存修改" : "编辑节点摘要"}</span>
         <button type="button" disabled={saving} onClick={() => { setDraft(summary); setEditing(false); }}><X size={13} />取消</button>
@@ -131,10 +135,12 @@ function NodeDetails({ selected, paths, directRelationCount, isCore, sourceLabel
     <section className="graph-node-sources">
       <header><h3><FileText size={14} />来源文件</h3><span>{sources.length} 个文档</span></header>
       <div className="graph-node-sources__list">{sources.map((source) => {
-        const label = source.source_path || sourceLabels.get(source.source_id) || source.original_path || source.source_id;
+        const label = (portable && source.relative_path) || source.source_path || sourceLabels.get(source.source_id) || source.original_path || source.source_id;
         const content = <><FileText size={13} /><span>{label}</span></>;
         return <div key={source.source_id} className={`graph-node-source ${activeSource?.source_id === source.source_id ? "is-active" : ""}`}>
-          {source.source_path && source.exists_status === "active" ?
+          {portable ? source.relative_path && source.exists_status === "active" ?
+            <Link to={link("/documents", { source: source.source_id })} title="查看处理稿">{content}</Link> :
+            <span>{content}</span> : source.source_path && source.exists_status === "active" ?
             <Link to={`/documents?source=${encodeURIComponent(source.source_id)}`} title="在知识库中打开原文件">{content}</Link> :
             <span title="原文件未映射或已移除">{content}</span>}
           <button type="button" aria-label={`查看来源详情：${label}`}
@@ -142,16 +148,16 @@ function NodeDetails({ selected, paths, directRelationCount, isCore, sourceLabel
         </div>;
       })}</div>
       {activeSource ? <dl>
-        <div><dt>原文件</dt><dd>{originalLink ?
+        {!portable && <div><dt>原文件</dt><dd>{originalLink ?
           <Link to={originalLink} title="在知识库中打开原文件"><FileText size={12} /><span>{activeSource.source_path}</span></Link> :
-          activeSource.source_path || "暂无原文件映射"}</dd></div>
+          activeSource.source_path || "暂无原文件映射"}</dd></div>}
         <div><dt>处理文件</dt><dd>{activeSource.relative_path ?
-          <Link to={`/build-status?source=${encodeURIComponent(activeSource.source_id)}`} title="在构建状态中打开预处理文件"><FileCode2 size={12} /><span>{activeSource.relative_path}</span></Link> : "暂无处理稿"}</dd></div>
+          <Link to={link(portable ? "/documents" : "/build-status", { source: activeSource.source_id })} title="打开预处理文件"><FileCode2 size={12} /><span>{activeSource.relative_path}</span></Link> : "暂无处理稿"}</dd></div>
       </dl> : !loading && <p className="field-hint">暂无来源绑定</p>}
-      <footer>
+      {!portable && <footer>
         <button className="graph-node-delete" type="button" disabled={saving || dirty} onClick={() => void remove()}><Trash2 size={13} />删除节点</button>
         {originalLink && <Link to={originalLink}><ExternalLink size={13} />打开原文件</Link>}
-      </footer>
+      </footer>}
     </section>
   </article>;
 }

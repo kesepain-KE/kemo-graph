@@ -6,13 +6,16 @@ import {
   Download,
   History,
   KeyRound,
+  Moon,
   Network,
+  Palette,
   Power,
   RefreshCw,
   RotateCcw,
   Save,
   Scissors,
   ServerCog,
+  Sun,
   Tag,
   TextSearch,
   Workflow,
@@ -23,8 +26,14 @@ import { api } from "../api/api";
 import { ErrorNotice, InfoNotice, LoadingState } from "../components/Feedback";
 import { ModelPicker } from "../components/ModelPicker";
 import { PageIntro } from "../components/PageIntro";
+import { RefreshButton } from "../components/RefreshButton";
+import { ScaleControl } from "../components/ScaleControl";
+import { SelectionPill } from "../components/SelectionPill";
 import { ThemedSelect } from "../components/ThemedSelect";
+import { setTheme, useAppearance } from "../store/appearance";
 import type { ConfigData, ModelCatalogData, ModelTask, UpdateStatusData } from "../types/api";
+import { manualRefresh } from "../utils/refreshFeedback";
+import { revealTheme } from "../utils/revealTheme";
 
 type FieldKind = "boolean" | "model" | "number" | "password" | "select" | "text" | "time";
 
@@ -69,6 +78,13 @@ type ConfigGroup = {
 };
 
 const groups: ConfigGroup[] = [
+  {
+    id: "appearance",
+    title: "外观与主题",
+    description: "风格、字号与密度",
+    icon: Palette,
+    sections: [],
+  },
   {
     id: "gateway",
     title: "网关连接",
@@ -385,6 +401,8 @@ export function SettingsPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const panelRef = useRef<HTMLElement>(null);
+  const modelRefreshWaiterRef = useRef<{ resolve: () => void; reject: (err: unknown) => void } | null>(null);
+  const appearance = useAppearance();
 
   const activeGroup = groups.find((group) => group.id === activeGroupId) ?? groups[0];
   const dirty = useMemo(
@@ -395,7 +413,7 @@ export function SettingsPage() {
     && JSON.stringify(config.kemo) !== JSON.stringify(savedConfig.kemo));
   const catalogError = gatewayDirty ? "网关连接有未保存的修改，请保存配置后更新模型列表。" : modelsError;
 
-  const loadConfig = useCallback(async () => {
+  const loadConfig = useCallback(async (): Promise<boolean> => {
     setLoading(true);
     setError(null);
     setNotice(null);
@@ -404,10 +422,12 @@ export function SettingsPage() {
       const data = await api.getConfig();
       setConfig(data);
       setSavedConfig(data);
+      return true;
     } catch (caught) {
       setConfig(null);
       setSavedConfig(null);
       setError(caught instanceof Error ? caught.message : "无法读取配置");
+      return false;
     } finally {
       setLoading(false);
     }
@@ -417,25 +437,40 @@ export function SettingsPage() {
     void loadConfig();
   }, [loadConfig]);
 
+  useEffect(() => () => {
+    modelRefreshWaiterRef.current = null;
+  }, []);
+
   useEffect(() => {
     if (!savedConfig) return;
     const controller = new AbortController();
+    const waiter = modelRefreshWaiterRef.current;
+    modelRefreshWaiterRef.current = null;
     setModelCatalog(null);
     setModelsError(null);
     if (getConfigValue(savedConfig, "kemo.api_key_source") === "none") {
       setModelsLoading(false);
       setModelsError("请先在「网关连接」中配置并保存 API Key。");
+      waiter?.reject(new Error("请先配置 API Key"));
       return;
     }
     setModelsLoading(true);
     void api.getModels(controller.signal).then((data) => {
-      if (!controller.signal.aborted) setModelCatalog(data);
+      if (!controller.signal.aborted) {
+        setModelCatalog(data);
+        waiter?.resolve();
+      }
     }).catch((caught: unknown) => {
-      if (!controller.signal.aborted) setModelsError(caught instanceof Error ? caught.message : "无法读取上游模型列表");
+      if (!controller.signal.aborted) {
+        setModelsError(caught instanceof Error ? caught.message : "无法读取上游模型列表");
+        waiter?.reject(caught);
+      }
     }).finally(() => {
       if (!controller.signal.aborted) setModelsLoading(false);
     });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+    };
   }, [savedConfig, modelsRevision]);
 
 
@@ -587,9 +622,17 @@ export function SettingsPage() {
       <PageIntro
         title="系统配置"
         actions={
-          <button className="button button--secondary" disabled={loading || saving} onClick={() => void loadConfig()}>
-            <RotateCcw className={loading ? "spin" : ""} size={16} />重新读取
-          </button>
+          <RefreshButton
+            className="button button--secondary"
+            iconSize={16}
+            busy={loading}
+            disabled={loading || saving}
+            onClick={() => void manualRefresh(async () => {
+              if (!(await loadConfig())) throw new Error("无法读取配置");
+            }, "read")}
+          >
+            重新读取
+          </RefreshButton>
         }
       />
 
@@ -606,7 +649,8 @@ export function SettingsPage() {
           <div className="settings-layout">
           <aside className="settings-nav" aria-label="配置分组">
             <div className="settings-nav__header"><strong>配置分组</strong><small>{groups.length} 组</small></div>
-            <div className="settings-nav__list">
+            <div className="settings-nav__list pill-host">
+              <SelectionPill value={activeGroup.id} selector=".settings-nav__item.is-active" />
               {groups.map(({ id, title, description, icon: Icon, sections }) => (
                 <button
                   className={`settings-nav__item ${activeGroup.id === id ? "is-active" : ""}`}
@@ -619,7 +663,7 @@ export function SettingsPage() {
                 >
                   <span className="settings-nav__icon"><Icon size={17} /></span>
                   <span><strong>{title}</strong><small>{description}</small></span>
-                  <span className="settings-nav__count" aria-hidden="true">{sections.reduce((count, section) => count + section.fields.length, 0)}</span>
+                  <span className="settings-nav__count" aria-hidden="true">{id === "appearance" ? 3 : sections.reduce((count, section) => count + section.fields.length, 0)}</span>
                 </button>
               ))}
             </div>
@@ -629,7 +673,7 @@ export function SettingsPage() {
             <div className="settings-save-bar">
               <div>
                 <h2 id="settings-active-title">{activeGroup.title}</h2>
-                <span role="status">{dirty ? "有未保存修改" : "已保存"}</span>
+                <span role="status">{activeGroup.id === "appearance" ? "即时生效 · 本地记忆" : dirty ? "有未保存修改" : "已保存"}</span>
               </div>
               <div className="settings-save-actions">
                 <button className="button button--secondary" disabled={saving || !dirty} onClick={reset} title="恢复所有分组到上次保存的配置">
@@ -642,7 +686,59 @@ export function SettingsPage() {
               </div>
             </div>
 
-            <section ref={panelRef} className="settings-panel" id="settings-panel" aria-labelledby="settings-active-title">
+            <section key={activeGroup.id} ref={panelRef} className="settings-panel" id="settings-panel" aria-labelledby="settings-active-title">
+              {activeGroup.id === "appearance" ? (
+                <>
+                  <div className="settings-section">
+                    <div className="settings-section__title">
+                      <h3>主题风格</h3>
+                      <p>采用纯净高对比中性色阶与克制交互细节，切换立即生效并持久化在当前浏览器。</p>
+                    </div>
+                    <div className="settings-theme-grid" role="radiogroup" aria-label="主题风格">
+                      {[
+                        { id: "light" as const, title: "高级白", sub: "中性白灰 · 清晰轻盈", previewClass: "is-light", icon: Sun },
+                        { id: "dark" as const, title: "高级黑", sub: "柔和黑灰 · 沉静专注", previewClass: "is-dark", icon: Moon },
+                      ].map((option) => {
+                        const ThemeIcon = option.icon;
+                        const active = appearance.theme === option.id;
+                        return (
+                          <button
+                            key={option.id}
+                            type="button"
+                            role="radio"
+                            aria-checked={active}
+                            className={`settings-theme-card ${active ? "is-active" : ""}`}
+                            onClick={(event) => {
+                              if (appearance.theme === option.id) return;
+                              revealTheme(event.currentTarget, () => setTheme(option.id), "card");
+                            }}
+                          >
+                            <div className={`settings-theme-preview ${option.previewClass}`} aria-hidden="true">
+                              <span />
+                              <span />
+                              <span />
+                            </div>
+                            <div className="settings-theme-meta">
+                              <span>
+                                <ThemeIcon size={15} />
+                                <strong>{option.title}</strong>
+                              </span>
+                              <small>{option.sub}</small>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <div className="settings-section">
+                    <div className="settings-section__title">
+                      <h3>文字与界面缩放</h3>
+                      <p>与顶栏 T 菜单同步，可随场景微调基础字号与列表间距密度。</p>
+                    </div>
+                    <ScaleControl size="comfortable" />
+                  </div>
+                </>
+              ) : null}
               {activeGroup.sections.map((section) => (
                 <div className="settings-section" key={section.title}>
                   <div className="settings-section__title">
@@ -677,7 +773,14 @@ export function SettingsPage() {
                                 loading={modelsLoading && !gatewayDirty}
                                 error={catalogError}
                                 onChange={(nextValue) => updateField(field, nextValue)}
-                                onRefresh={gatewayDirty ? undefined : () => setModelsRevision((revision) => revision + 1)}
+                                onRefresh={gatewayDirty ? undefined : () => {
+                                  void manualRefresh(
+                                    () => new Promise<void>((resolve, reject) => {
+                                      modelRefreshWaiterRef.current = { resolve, reject };
+                                      setModelsRevision((revision) => revision + 1);
+                                    }),
+                                  );
+                                }}
                               />
                             ) : field.kind === "select" || field.kind === "boolean" ? (
                               <ThemedSelect

@@ -1,0 +1,72 @@
+.root {
+  display: grid;
+  gap: 12px;
+  padding: 8px;
+}
+
+.comfortable {
+  padding: 0;
+  gap: 14px;
+}
+
+.row {
+  display: grid;
+  gap: 7px;
+}
+
+.head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--text-primary);
+}
+
+.head svg {
+  color: var(--text-tertiary);
+}
+
+.track {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  padding: 3px;
+  border-radius: var(--r-full);
+  background: var(--bg-sunken);
+  border: 1px solid var(--border-subtle);
+}
+
+.track > :global(.selection-pill) {
+  background: var(--bg-surface);
+  border-radius: var(--r-full);
+  box-shadow: var(--shadow-xs), inset 0 0 0 1px var(--border-subtle);
+}
+
+:global([data-theme="dark"]) .track > :global(.selection-pill) {
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-sm), inset 0 0 0 1px var(--border);
+}
+
+.option {
+  position: relative;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--r-full);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--dur-fast) var(--ease);
+}
+
+.option:hover {
+  color: var(--text-primary);
+}
+
+.option.active {
+  color: var(--text-primary);
+  font-weight: 600;
+}
