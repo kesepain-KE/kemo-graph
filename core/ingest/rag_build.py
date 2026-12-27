@@ -5,8 +5,8 @@ from core.graph.evidence import bind_chunks, source_patterns
 from core.documents.chunker.engine import document_chunks
 from core.documents.errors import IngestError
 
-def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
-    started_at = time.perf_counter()
+
+def _prepare_chunks(self, record, text):
     self._log_event(
         "rag_build_start",
         f"path={record.relative_path}, source_id={record.source_id}",
@@ -42,7 +42,18 @@ def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
         dimensions=self.settings.models.embedding_dimensions,
     )
     self._advance_build_step(record.source_id, "rag", "persist", "写入切片与向量")
-    chunk_ids = [str(uuid4()) for _ in text_chunks]
+    return chunk_specs, embedding_result, vectors
+
+
+def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
+    if self._factory is not None:
+        from core.ingest.rag_repository import build_rag
+
+        return build_rag(self, record, text)
+
+    started_at = time.perf_counter()
+    chunk_specs, embedding_result, vectors = _prepare_chunks(self, record, text)
+    chunk_ids = [str(uuid4()) for _ in chunk_specs]
     node_ids = self._current_graph_node_ids(record.source_id, record.content_hash)
     patterns = source_patterns(self.paths, record.source_id, record.content_hash, node_ids)
     rag_engine = self._get_rag_engine()
@@ -148,14 +159,16 @@ def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
         record.source_id,
         record.content_hash,
     )
+    _log_rag_done(self, record, len(chunk_specs), entity_result["updated"], started_at)
+
+
+def _log_rag_done(self, record, count, updated, started_at):
     self._log_event(
         "rag_build_done",
-        (
-            f"path={record.relative_path}, chunks={len(chunk_ids)}, "
-            f"entity_vectors={entity_result['updated']}"
-        ),
+        f"path={record.relative_path}, chunks={count}, entity_vectors={updated}",
         _elapsed_ms(started_at),
     )
+
 
 def _build_entity_vectors_for_source(
     self,

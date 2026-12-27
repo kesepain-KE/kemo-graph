@@ -12,12 +12,12 @@ from core.ingest import Ingestor, graph_build
 from core.ingest.graph_tools_repository import StagedGraph
 from core.storage import connect_graph
 from core.storage.contracts.repository import (
-    Bindings, Counts, Node, Page, ProjectionPending, RevisionChanged, Revisions, StorageError,
+    Bindings, Counts, Node, Page, ProjectionPending, RevisionChanged, Revisions, SourceFilter, StorageError,
 )
 from core.storage.factory import open_factory
 from core.storage.paths import get_database_paths
 from test_graph_repository_ingest import (
-    AT, HASH, ONE, RECORD, SOURCE, TEXT, AtomicFactory, config, lite, seed_graph, seed_rag,
+    AT, HASH, ONE, RECORD, SOURCE, TEXT, AtomicFactory, config, embed_documents, lite, seed_graph, seed_rag,
 )
 
 
@@ -245,12 +245,22 @@ def test_auto_and_mixed_preflight(lite, probe):
     rev = factory.revisions()
     with (patch.object(graph_build, "supports_structured_output", side_effect=[probe]) as capability,
           patch.object(owner, "_extract_graph_sections", return_value=[ONE]) as structured,
-          patch.object(graph_build, "chat_with_tools") as tools):
+          patch.object(graph_build, "chat_with_tools", side_effect=lambda tool_handler, **kw: tool_handler("finish", {})) as tools,
+          patch.object(owner, "_embedder", side_effect=embed_documents)):
+        invalid = Ingestor(settings=config(owner.external_dir, "postgresql"),
+                           external_dir=owner.external_dir, factory=factory)
         with patch.object(factory, "write", side_effect=AssertionError("预检不得写入")):
-            with pytest.raises(IngestError, match="RAG"):
-                owner.ingest(["doc.md", "later.md"], mode="both")
+            with pytest.raises(IngestError, match="后端"):
+                invalid.ingest(["doc.md", "later.md"], mode="both")
         assert factory.revisions() == rev and not capability.called
-        assert owner.ingest(["doc.md"], mode="both")["graph_updated"] == 1
+        result = owner.ingest(["doc.md", "later.md"], mode="both")
+        assert (result["graph_updated"], result["rag_updated"], result["failed"]) == (2, 1, 0), result
+        with factory.snapshot() as read:
+            assert not tuple(read.rag.by_source(sid))
+            later, = (row for row in read.sources.stream(SourceFilter(status="active")) if row.source_id != sid)
+            assert (later.graph_hash, later.rag_hash, later.rag_status) == (HASH, HASH, "ready")
+            chunk, = read.rag.by_source(later.source_id, HASH)
+            assert chunk.content == TEXT and len(read.rag.owners("embeddings", [chunk.chunk_id])) == 1
         assert capability.call_count == 1
         assert structured.called == (probe is True) and tools.called == (probe is not True)
 

@@ -23,6 +23,7 @@ from core.storage.contracts.repository import (
 )
 from core.storage.factory import open_factory
 from core.storage.portable import STORAGE_DIRECTORY_NAME
+from provider.embedding import EmbeddingResult
 
 TEXT = "# 章节\n新甲支持乙方。另甲与同名以及新节点。"
 HASH = sha256(TEXT.encode()).hexdigest()
@@ -280,7 +281,7 @@ def test_factory_identity_rejected_before_scan_and_direct_write(lite, tmp_path, 
         target = Ingestor(settings=settings, external_dir=owner.external_dir, factory=candidate)
         with (patch.object(candidate, "snapshot", side_effect=AssertionError("unexpected snapshot")),
               patch.object(candidate, "write", side_effect=AssertionError("unexpected write"))):
-            for mode in ("graph", "both"):
+            for mode in ("graph", "both", "rag"):
                 with pytest.raises(IngestError, match=message):
                     target.ingest(mode=mode)
             with pytest.raises(IngestError, match=message):
@@ -299,19 +300,26 @@ def test_factory_identity_rejected_before_scan_and_direct_write(lite, tmp_path, 
     assert _source_state(factory, sid) == before
 
 
-def test_preflight_rejects_entire_mixed_batch_tools_and_auto(lite, monkeypatch):
+def embed_documents(texts):
+    return EmbeddingResult([[1., 0., 0.] for _ in texts], "S")
+
+
+def test_mixed_rag_batch_then_tools_and_auto(lite, monkeypatch):
     owner, factory, sid = lite
     owner._mark_source_ready(sid, "rag", HASH)
     (owner.external_dir / "later.md").write_bytes(TEXT.encode())
     other, = owner.scan_sources().new_source_ids
-    rev = factory.revisions()
-    with patch.object(factory, "write", side_effect=AssertionError("混合批次不得写入")):
-        for mode in ("both", "rag"):
-            with pytest.raises(IngestError, match="RAG"):
-                owner.ingest(["doc.md", "later.md"], mode=mode)
+    monkeypatch.setattr(owner, "_embedder", embed_documents)
+    with patch.object(graph_build, "require_structured", side_effect=AssertionError("纯 RAG 不应探测图谱")):
+        result = owner.ingest(["doc.md", "later.md"], mode="rag")
+    assert (result["skipped"], result["rag_updated"], result["failed"]) == (1, 1, 0), result
     with factory.snapshot() as read:
-        assert read.pin.rev == rev and not read.sources.steps([sid, other])
+        assert not read.sources.steps([sid]) and not tuple(read.rag.by_source(sid))
         assert all(read.sources.get(k).graph_status == "pending" for k in (sid, other))
+        assert (read.sources.get(other).rag_status, read.sources.get(other).rag_hash) == ("ready", HASH)
+        chunk, = read.rag.by_source(other, HASH)
+        meta, = read.rag.owners("embeddings", [chunk.chunk_id])
+        assert chunk.content == TEXT and meta.source_id == other
 
     # BB 始终可见。首次构建新增 AA；重建时旧 AA 在第一页被隐藏，第二页只剩 BB。
     with factory.write({"graph"}) as tx:

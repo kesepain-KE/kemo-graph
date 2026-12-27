@@ -34,60 +34,13 @@ class IngestFactory(UnitOfWork, Protocol):
     def files(self) -> DocumentFiles: ...
 
 
-_RAG_UNAVAILABLE = "Factory RAG 或 Graph+RAG 构建链路尚未迁移"
-
-
-def _preflight_rag(owner, requested, should_run, failed_targets):
-    """扫描也可能发布来源。先按同一份扫描规则只读判断是否会产生 RAG 任务。"""
-    from core.ingest import scan_repository as repo
-
-    if failed_targets is not None:
-        if any(target["rag"] for target in failed_targets.values()):
-            raise IngestError(_RAG_UNAVAILABLE)
-        return
-
-    settings = owner.settings
-    plans = repo._files(owner, requested)
-    graph, rag = settings.graph_extraction_signature(), repo.chunking_signature(settings)
-    pending = []
-    with owner._factory.snapshot() as read:
-        count, _, reset_rag = repo._read_plan(
-            read, plans, requested is None, False, graph, rag, ScanResult([], [], [], [], []),
-        )
-        if count is not None:
-            repo._capacity(owner, count)
-        for batch, rows, _ in repo._batches(read.sources, plans.values()):
-            for plan in batch:
-                if plan.stamp is None:
-                    continue
-                row = rows.get(plan.key)
-                if reset_rag or plan.rag_changed or plan.restored or row is None:
-                    raise IngestError(_RAG_UNAVAILABLE)
-                if plan.digest is None:
-                    pending.append((plan, row))
-                elif should_run(row, "rag"):
-                    raise IngestError(_RAG_UNAVAILABLE)
-
-    # 时间戳变化不意味着内容变化。与扫描一样，在快照外按预算核对。
-    size = 0
-    for plan, row in pending:
-        size += plan.stamp[0]
-        if settings.scan_max_hash_bytes is not None and size > settings.scan_max_hash_bytes:
-            raise IngestError(f"扫描哈希字节数 {size} 超过预算 scan_max_hash_bytes={settings.scan_max_hash_bytes}")
-        plan.digest = scan._digest(owner.external_dir / plan.relative, plan.stamp, settings.scan_hash_block_bytes)
-        if plan.digest == plan.stale_digest:
-            raise DocumentContentConflictError(f"正文仍为旧扫描版本，拒绝覆盖来源：{plan.relative}")
-        if should_run(repo._source(plan, row, row.updated_at), "rag"):
-            raise IngestError(_RAG_UNAVAILABLE)
-
-
 def _factory_plan(owner: Ingestor, targets) -> tuple[list[tuple[_SourceRecord, bool, bool]], bool]:
-    """整批预检，不能等前面的 Graph 已发布才发现后面的文档需要 RAG。"""
+    """仅图谱任务需要选择抽取方式；纯 RAG 不探测 LLM。"""
     plan = list(targets)
-    if any(rag for _, _, rag in plan):
-        raise IngestError(_RAG_UNAVAILABLE)
     if any(graph for _, graph, _ in plan):
         return plan, graph_build.require_structured(owner)
+    if any(rag for _, _, rag in plan):
+        validate_factory(owner._factory, owner.settings)
     return plan, False
 
 
@@ -123,7 +76,7 @@ class Ingestor:
         self.graph_prompt_path = Path(graph_prompt_path)
         self.graph_extract_prompt_path = Path(graph_extract_prompt_path)
         self._embedder = embedder or (
-            lambda texts: embed(texts, settings=self.settings)
+            lambda texts: embed(texts, settings=self.settings, input_type="document")
         )
         self._rag_engine = rag_engine
         self._tool_provider = tool_provider or get_graph_tools
@@ -168,7 +121,7 @@ class Ingestor:
         with self._write_lock:
             # 扫描本身会更新来源和签名。完整 Factory 在扫描前校验；
             # 仅提供扫描端口的旧 UoW 在确定需要构建时也必须通过预检。
-            if self._factory is not None and (mode == "graph" or hasattr(self._factory, "read_only")):
+            if self._factory is not None and (mode != "both" or hasattr(self._factory, "read_only")):
                 validate_factory(self._factory, self.settings)
             # Preserve the failed scope before scan invalidates statuses for
             # changed content/configuration. Never retry unrelated pending work.
@@ -190,8 +143,6 @@ class Ingestor:
                 retry = requested_paths is not None or retry_failed
                 return force or status == "pending" or (status == "failed" and retry)
 
-            if self._factory is not None and mode != "graph":
-                _preflight_rag(self, requested_paths, should_run, failed_targets if failed_only else None)
             scanned = (
                 self.scan_sources() if requested_paths is None
                 else scan.scan_paths(self, requested_paths)
@@ -285,25 +236,29 @@ class Ingestor:
                 if self._factory is None:
                     for pipeline in pipelines:
                         self._finish_build(record.source_id, pipeline)
-                if graph_should_run:
+                for pipeline in pipelines:
                     if self._factory is None:
-                        self._set_source_status(record.source_id, "graph", "processing")
+                        self._set_source_status(record.source_id, pipeline, "processing")
                     else:
-                        state._transition(self._factory, record.source_id, "graph", "processing", record.content_hash)
+                        state._transition(self._factory, record.source_id, pipeline, "processing", record.content_hash)
                     ready_committed = False
                     try:
-                        self._advance_build_step(record.source_id, "graph", "extract", "抽取实体与关系")
-                        if self._factory is None:
-                            self._update_graph_for_source(record, text)
-                        elif structured:
-                            self._extract_graph_structured(record, text, track_progress=True)
+                        if pipeline == "rag":
+                            self._advance_build_step(record.source_id, pipeline, "chunk", "文档切片")
+                            self._update_rag_for_source(record, text)
                         else:
-                            self._extract_graph_with_tools(record, text, track_progress=True)
-                        self._mark_source_ready(record.source_id, "graph", record.content_hash)
+                            self._advance_build_step(record.source_id, pipeline, "extract", "抽取实体与关系")
+                            if self._factory is None:
+                                self._update_graph_for_source(record, text)
+                            elif structured:
+                                self._extract_graph_structured(record, text, track_progress=True)
+                            else:
+                                self._extract_graph_with_tools(record, text, track_progress=True)
+                        self._mark_source_ready(record.source_id, pipeline, record.content_hash)
                         ready_committed = True
-                        self._finish_build(record.source_id, "graph")
-                        detail["graph"] = "updated"
-                        result["graph_updated"] += 1
+                        self._finish_build(record.source_id, pipeline)
+                        detail[pipeline] = "updated"
+                        result[f"{pipeline}_updated"] += 1
                     except Exception as exc:
                         # 存储提交结果可能未知；ready 提交后也不能因进度写入失败而回写 failed。
                         if self._factory is not None and (
@@ -311,38 +266,15 @@ class Ingestor:
                         ):
                             raise
                         if self._factory is None:
-                            self._set_source_status(record.source_id, "graph", "failed")
+                            self._set_source_status(record.source_id, pipeline, "failed")
                         else:
-                            state._transition(self._factory, record.source_id, "graph", "failed", record.content_hash)
-                        self._finish_build(record.source_id, "graph", str(exc))
-                        detail["graph"] = "failed"
-                        detail["graph_error"] = str(exc)
+                            state._transition(self._factory, record.source_id, pipeline, "failed", record.content_hash)
+                        self._finish_build(record.source_id, pipeline, str(exc))
+                        detail[pipeline] = "failed"
+                        detail[f"{pipeline}_error"] = str(exc)
                         document_failed = True
                         self._log_event(
-                            "graph_build_failed",
-                            f"{record.relative_path}: {exc}",
-                            level="ERROR",
-                        )
-
-                if rag_should_run:
-                    self._set_source_status(record.source_id, "rag", "processing")
-                    try:
-                        self._advance_build_step(record.source_id, "rag", "chunk", "文档切片")
-                        self._update_rag_for_source(record, text)
-                        self._mark_source_ready(
-                            record.source_id, "rag", record.content_hash
-                        )
-                        self._finish_build(record.source_id, "rag")
-                        detail["rag"] = "updated"
-                        result["rag_updated"] += 1
-                    except Exception as exc:
-                        self._set_source_status(record.source_id, "rag", "failed")
-                        self._finish_build(record.source_id, "rag", str(exc))
-                        detail["rag"] = "failed"
-                        detail["rag_error"] = str(exc)
-                        document_failed = True
-                        self._log_event(
-                            "rag_build_failed",
+                            f"{pipeline}_build_failed",
                             f"{record.relative_path}: {exc}",
                             level="ERROR",
                         )
@@ -417,7 +349,6 @@ class Ingestor:
         return prompt._build_graph_system_prompt(self, record)
 
     def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
-        self._require_lite("Graph/RAG 构建")
         return rag_build._update_rag_for_source(self, record, text)
 
     def _build_entity_vectors_for_source(self, source_id: str, content_hash: str) -> dict[str, Any]:

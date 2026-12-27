@@ -33,18 +33,21 @@ def validate_factory(factory: UnitOfWork, settings: AppConfig) -> bool:
     from core.storage.lite_repository import LiteFactory
 
     if getattr(factory, "read_only", False):
-        raise IngestError("只读 Factory 禁止构建图谱")
+        raise IngestError("只读 Factory 禁止构建图谱或 RAG")
     heavy = not isinstance(factory, LiteFactory)
     expected = "postgresql" if heavy else "sqlite"
     if settings.storage.backend != expected:
-        raise IngestError(f"Factory 与配置后端不一致：需要 {expected}，实际为 {settings.storage.backend}，禁止回退")
+        message = f"Factory 与配置后端不一致：需要 {expected}，实际为 {settings.storage.backend}，禁止回退"
+        if not hasattr(factory, "read_only"):
+            message = f"仅扫描端口的构建链路尚未迁移：{message}"
+        raise IngestError(message)
     return heavy
 
 
 def _source(tx: Read, record: _SourceRecord) -> Source:
     row = tx.sources.get(record.source_id)
     if row is None or row.exists_status != "active" or row.content_hash != record.content_hash:
-        raise DocumentContentConflictError("来源不存在、已失效或内容哈希已变化，拒绝写入图谱")
+        raise DocumentContentConflictError("来源不存在、已失效或内容哈希已变化，拒绝发布构建结果")
     return row
 
 
@@ -178,14 +181,18 @@ def _bind_and_cleanup(tx: Write, old_ids: set[str], nodes: dict[str, NodeLink],
 
     invalid.update(orphans)
     unchanged = touched.keys() - invalid
-    if unchanged:
-        owners = {meta.owner for meta in tx.rag.owners("entity_embeddings", tuple(unchanged))}
-        for key in unchanged:
-            node = touched[key]
-            flag = int(key in owners)
-            if node.has_entity_embedding != flag:
-                graph.put_node(replace(node, has_entity_embedding=flag), expected_summary=node.summary)
+    _sync_entity_flags(tx, {key: touched[key] for key in unchanged})
     return _Cleanup(tuple(invalid), orphans, groups)
+
+
+def _sync_entity_flags(tx: Write, nodes: dict[str, Node]) -> None:
+    if not nodes:
+        return
+    owners = {meta.owner for meta in tx.rag.owners("entity_embeddings", tuple(nodes))}
+    for key, node in nodes.items():
+        flag = int(key in owners)
+        if node.has_entity_embedding != flag:
+            tx.graph.put_node(replace(node, has_entity_embedding=flag), expected_summary=node.summary)
 
 
 def _patterns(graph: GraphRepository, source: Source):
@@ -219,12 +226,15 @@ def _sync_rag(tx: Write, source: Source, cleanup: _Cleanup) -> None:
     if source.rag_hash != source.content_hash:
         return
 
+    _bind_chunks(tx, source, rag.by_source(source.source_id, source.content_hash, batch=400))
+
+
+def _bind_chunks(tx: Write, source: Source, chunks) -> None:
     patterns = _patterns(tx.graph, source)
-    rag.unlink(source=source.source_id)
-    chunks = rag.by_source(source.source_id, source.content_hash, batch=400)
+    tx.rag.unlink(source=source.source_id)
     matches = direct_links((vars(chunk) for chunk in chunks), patterns)
     for batch in batched(matches, 400):
-        rag.bind([
+        tx.rag.bind([
             Link(chunk_id=chunk, node_id=node, section_id=section, char_start=start, char_end=end,
                  evidence_text=quote, evidence_type="direct", confidence=confidence, weight=1.0)
             for chunk, node, section, start, end, quote, confidence in batch

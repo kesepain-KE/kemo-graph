@@ -89,12 +89,7 @@ def require_structured(self) -> bool:
     if self._factory is not None:
         from core.ingest.graph_repository import validate_factory
 
-        try:
-            validate_factory(self._factory, self.settings)
-        except IngestError as exc:
-            if not hasattr(self._factory, "read_only"):
-                raise IngestError(f"仅扫描端口的构建链路尚未迁移：{exc}") from exc
-            raise
+        validate_factory(self._factory, self.settings)
     mode = self.settings.graph_build_mode
     if mode != "auto":
         return mode == "structured"
