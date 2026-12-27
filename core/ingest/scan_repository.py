@@ -14,6 +14,8 @@ from core.documents.library import _is_link
 from core.documents.paths import _hash_relative_path, _path_key, _safe_source_path
 from core.storage.contracts.repository import Scan, Source, SourceFilter
 
+from .delete_repository import delete_missing, remove_map
+from .graph_repository import validate_factory
 from .scan import (
     ScanResult, _digest, _library_path, _missing_original, _snapshot, _walk_markdown,
 )
@@ -27,6 +29,7 @@ class _Plan:
     original: str
     library: str | None
     mapped: bool
+    prior: dict | None = None
     source_id: str | None = None
     previous_hash: str | None = None
     digest: str | None = None
@@ -51,10 +54,6 @@ def _capacity(owner, count):
         owner._log_event("scan_capacity", f"documents={count}, max_documents={limit}", level="WARNING")
 
 
-def _deletion(reason):
-    raise IngestError(f"Heavy 删除链路尚未迁移；{reason}，未执行任何写入")
-
-
 def _files(owner, requested):
     root = owner.external_dir
     if requested is None:
@@ -74,7 +73,7 @@ def _files(owner, requested):
         key = _path_key(item.markdown_path)
         if keys is not None and key not in keys:
             continue
-        mappings[key] = item.original_path
+        mappings[key] = item
 
     plans = {}
     for name in sorted(paths, key=str.casefold):
@@ -96,16 +95,17 @@ def _files(owner, requested):
                 raise
             stamp = None
         mapping = mappings.pop(_path_key(name), None)
-        if mapping is not None and _missing_original(owner, None, mapping):
-            _deletion("发现孤儿 file_map 映射")
-        original = mapping or str(path)
+        original = mapping.original_path if mapping else str(path)
         plans[key] = _Plan(name, key, stamp, original, _library_path(owner, original), mapping is not None)
     # 全库枚举不会返回已消失的 Markdown，仍须核对剩余映射。
-    for name, original in mappings.items():
-        if _hash_relative_path(name) in plans:
+    for item in mappings.values():
+        name, original = item.markdown_path, item.original_path
+        key = _hash_relative_path(name)
+        if key in plans:
             raise IngestError(f"规范化路径发生冲突：{name}")
         if _missing_original(owner, None, original):
-            _deletion("发现孤儿 file_map 映射")
+            _safe_source_path(root, name)
+            plans[key] = _Plan(name, key, None, original, None, True)
     return plans
 
 
@@ -139,42 +139,83 @@ def _compare(plan, row, scan, graph, rag):
     return cached and not plan.restored
 
 
-def _read_plan(read, plans, full, verify, graph, rag, result):
-    if full:
-        for row in read.sources.stream(SourceFilter()):
-            if row.path_hash not in plans:
-                if row.exists_status != "deleted":
-                    _deletion("全库扫描发现缺失来源")
-                result.deleted_source_ids.append(row.source_id)
-
-    activated = set()
+def _read_plan(read, plans, full, verify, graph, rag, result, missing):
+    activated = False
     has_graph = has_rag = False
     for batch, rows, scans in _batches(read.sources, plans.values()):
         for plan in batch:
             row = rows.get(plan.key)
             scan = scans.get(row.source_id) if row else None
             cached = _compare(plan, row, scan, graph, rag)
+            if row is not None:
+                plan.prior = dict(source_uri=row.source_uri, original_path=row.original_path,
+                                  library_path=row.library_path, exists_status=row.exists_status,
+                                  relative_path=row.relative_path)
             if plan.stamp is None:
-                if row is not None:
-                    if row.exists_status != "deleted":
-                        _deletion("定向扫描发现缺失来源")
-                    result.deleted_source_ids.append(row.source_id)
                 continue
-            if row is None:
-                plan.source_id = str(uuid4())
             if not full and (row is None or plan.restored):
-                activated.add(plan.source_id)
+                activated = True
             if cached and not verify:
                 plan.digest = row.content_hash
             if scan is not None:
                 has_graph |= bool(scan.graph_signature)
                 has_rag |= bool(scan.rag_signature)
 
+    if full:
+        for row in read.sources.stream(SourceFilter()):
+            if row.path_hash not in plans:
+                result.deleted_source_ids.append(row.source_id)
+                if row.exists_status != "deleted":
+                    result.newly_deleted_source_ids.append(row.source_id)
+                    missing.append((row.source_id, row.relative_path, row.content_hash, row.exists_status))
+
     # 仅全库无签名时，才用已有派生数据判断是否整体失效。
     reset_graph = full and not has_graph and any(read.graph.counts().values.values())
     reset_rag = full and not has_rag and any(read.rag.counts().values.values())
-    count = read.sources.count(SourceFilter(status="active")) + len(activated) if activated else None
+    count = read.sources.count(SourceFilter(status="active")) if activated else None
     return count, reset_graph, reset_rag
+
+
+def _classify(owner, plans, result, missing, orphans):
+    for plan in plans:
+        mapping = plan.original if plan.mapped else None
+        orphan = _missing_original(owner, plan.prior, mapping)
+        if not orphan and plan.stamp is not None:
+            if plan.source_id is None:
+                plan.source_id = str(uuid4())
+            yield plan
+            continue
+        target = None
+        if plan.prior is not None:
+            status = plan.prior["exists_status"]
+            target = (plan.source_id, plan.prior["relative_path"], plan.previous_hash, status)
+            result.deleted_source_ids.append(plan.source_id)
+            if status != "deleted":
+                result.newly_deleted_source_ids.append(plan.source_id)
+                if not orphan:
+                    missing.append(target)
+        if orphan:
+            orphans.append((plan, target))
+
+
+def _apply_deletions(owner, missing, orphans):
+    for target in missing:
+        delete_missing(owner, *target, orphan=False)
+    for plan, target in orphans:
+        try:
+            current = _snapshot(owner.external_dir / plan.relative)
+        except FileNotFoundError:
+            current = None
+        matches = owner._factory.files.mapping(relative=plan.relative)
+        original = matches[0].original if matches else None
+        if (current != plan.stamp or original != (plan.original if plan.mapped else None)
+                or not _missing_original(owner, plan.prior, original)):
+            raise DocumentContentConflictError(f"扫描期间孤儿文件已变化：{plan.relative}")
+        if target is not None:
+            delete_missing(owner, *target, orphan=True)
+        else:
+            owner._delete_source_file(plan.relative)
+            remove_map(owner._factory, plan.relative)
 
 
 def _source(plan, row, now):
@@ -232,18 +273,22 @@ def scan_repository(owner, requested: set[str] | None, verify: bool) -> tuple[Sc
     plans = _files(owner, requested)
     graph, rag = settings.graph_extraction_signature(), chunking_signature(settings)
     result = ScanResult([], [], [], [], [])
+    missing, orphans = [], []
     with factory.snapshot(expected=pin.rev) as read:
         count, reset_graph, reset_rag = _read_plan(
-            read, plans, requested is None, verify, graph, rag, result,
+            read, plans, requested is None, verify, graph, rag, result, missing,
         )
+    active = list(_classify(owner, plans.values(), result, missing, orphans))
+    if missing or orphans:
+        validate_factory(factory, settings)
     if count is not None:
-        _capacity(owner, count)
+        added = sum(p.previous_hash is None or p.restored for p in active)
+        if added:
+            _capacity(owner, count + added - len(result.newly_deleted_source_ids))
 
     hashed_bytes = 0
     pending = []
-    for plan in plans.values():
-        if plan.stamp is None:
-            continue
+    for plan in active:
         if plan.digest is None:
             hashed_bytes += plan.stamp[0]
             budget = settings.scan_max_hash_bytes
@@ -265,4 +310,5 @@ def scan_repository(owner, requested: set[str] | None, verify: bool) -> tuple[Sc
             pending.append(plan)
     if pending:
         _publish(factory, pin, pending, graph, rag, reset_graph, reset_rag)
+    _apply_deletions(owner, missing, orphans)
     return result, hashed_bytes

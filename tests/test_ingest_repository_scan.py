@@ -45,17 +45,19 @@ def test_factory_scan_new_unchanged_changed_without_legacy_paths(tmp_path):
         assert row.library_path is None and row.source_uri is None
 
 
-def test_factory_scan_missing_active_source_rejects_before_write(tmp_path):
+def test_factory_scan_missing_active_source_tombstones_once(tmp_path):
     settings, factory = _owner(tmp_path)
     path = tmp_path / "markdown" / "a.md"
     path.write_text("one", encoding="utf-8")
     owner = Ingestor(settings=settings, external_dir=path.parent, factory=factory)
-    owner.scan_sources()
+    sid, = owner.scan_sources().new_source_ids
     before = factory.revisions()
     path.unlink()
-    with pytest.raises(IngestError, match="删除链路尚未迁移"):
-        owner.scan_sources()
-    assert factory.revisions() == before
+    assert owner.scan_sources() == scan.ScanResult([], [], [], [sid], [sid])
+    after, (row,), _, _ = _snapshot(factory)
+    assert after.sources > before.sources and row.exists_status == "deleted"
+    assert owner.scan_sources() == scan.ScanResult([], [], [], [sid], [])
+    assert factory.revisions() == after
 
 
 def test_factory_scan_skips_body_hash_until_verify(tmp_path):
@@ -103,7 +105,7 @@ def test_factory_status_missing_is_noop_and_ready_records_are_skipped(tmp_path):
     assert result["details"] == [{"path": "a.md", "graph": "skipped", "rag": "skipped"}]
 
 
-def test_factory_preserves_external_identity_and_rejects_orphan_mapping(tmp_path):
+def test_factory_preserves_external_identity_and_cleans_orphan_mapping(tmp_path):
     settings, factory = _owner(tmp_path)
     external = tmp_path / "markdown"
     external.mkdir(parents=True, exist_ok=True)
@@ -129,8 +131,9 @@ def test_factory_preserves_external_identity_and_rejects_orphan_mapping(tmp_path
     orphan = external / "orphan.md"
     orphan.write_text("orphan", encoding="utf-8")
     factory.files.update_map([Mapping(original=str(tmp_path / "missing.txt"), relative="orphan.md")])
-    with pytest.raises(IngestError, match="孤儿 file_map"):
-        owner.scan_sources()
+    assert owner.scan_sources() == scan.ScanResult([], [], [source_id], [], [])
+    assert not orphan.exists() and not factory.files.mapping(relative="orphan.md")
+    assert _snapshot(factory)[1] == (current,)
 
 
 def test_factory_deleted_missing_is_reported_and_restore_is_changed(tmp_path):
@@ -220,7 +223,9 @@ def test_mapping_only_changes_source_and_loads_once(tmp_path):
     assert rev != before[0] and b == before[1][1] and scans == before[2]
 
 
-def test_orphans_with_or_without_markdown_are_scoped_and_atomic(tmp_path):
+@pytest.mark.parametrize("present", [False, True])
+@pytest.mark.parametrize("paths", [None, ["orphan.md"]])
+def test_orphans_with_or_without_markdown_are_scoped_and_atomic(tmp_path, present, paths):
     settings, factory = _owner(tmp_path)
     root = tmp_path / "markdown"
     owner = Ingestor(settings=settings, external_dir=root, factory=factory)
@@ -230,19 +235,27 @@ def test_orphans_with_or_without_markdown_are_scoped_and_atomic(tmp_path):
     before = _snapshot(factory)
     data = (root / "file_map.json").read_bytes()
     (root / "a.md").write_bytes(b"different")
-    with patch.object(factory, "write", side_effect=AssertionError):
-        for present in (False, True):
-            if present:
-                (root / "orphan.md").write_bytes(b"orphan")
-            for paths in (None, ["orphan.md"]):
-                with pytest.raises(IngestError, match="孤儿 file_map"):
-                    owner.scan_sources(paths=paths)
+    orphan = root / "orphan.md"
+    if present:
+        orphan.write_bytes(b"orphan")
+    with patch.object(factory, "write", side_effect=StorageError("publish")):
+        with pytest.raises(StorageError, match="publish"):
+            owner.scan_sources()
     assert _snapshot(factory) == before
     assert (root / "file_map.json").read_bytes() == data
-    assert (root / "orphan.md").read_bytes() == b"orphan"
+    assert orphan.exists() == present
+    if present:
+        assert orphan.read_bytes() == b"orphan"
+    result = owner.scan_sources(paths=paths)
+    changed = [before[1][0].source_id] if paths is None else []
+    assert result == scan.ScanResult([], changed, [], [], [])
+    assert not orphan.exists() and not factory.files.mapping(relative="orphan.md")
+    assert (root / "a.md").read_bytes() == b"different"
+    if paths is not None:
+        assert _snapshot(factory) == before
 
 
-def test_restored_counts_toward_targeted_capacity_and_external_missing_rejected(tmp_path):
+def test_restored_counts_toward_targeted_capacity_and_external_missing_deleted(tmp_path):
     settings, factory = _owner(tmp_path)
     root = tmp_path / "markdown"
     owner = Ingestor(settings=settings, external_dir=root, factory=factory)
@@ -255,12 +268,16 @@ def test_restored_counts_toward_targeted_capacity_and_external_missing_rejected(
     owner.settings = settings.model_copy(update={"max_documents": 1})
     with pytest.raises(IngestError, match="max_documents"):
         owner.scan_sources(paths=["a.md", "a.md"])
+    assert _snapshot(factory) == before
     owner.settings = settings
     (root / "b.md").rename(root / "b.bak")
-    for paths in (["b.md"], None):
-        with pytest.raises(IngestError, match="删除链路尚未迁移"):
-            owner.scan_sources(paths=paths)
-    assert _snapshot(factory) == before
+    assert owner.scan_sources(paths=["b.md"]) == scan.ScanResult([], [], [], [b], [b])
+    assert owner.scan_sources() == scan.ScanResult([], [a], [], [b], [])
+    with factory.snapshot() as read:
+        assert read.sources.get(b).exists_status == "deleted"
+        assert read.sources.get(b).source_uri == "test://b"
+        assert read.sources.get(a).exists_status == "active"
+    assert (root / "b.bak").read_bytes() == b"x"
 
 
 def test_same_relative_path_different_hash_selection_and_missing(tmp_path):
@@ -277,8 +294,13 @@ def test_same_relative_path_different_hash_selection_and_missing(tmp_path):
     assert [r.source_id for r in owner._select_active_sources(requested, "both", allow_missing=True)] == [b, a]
     with pytest.raises(IngestError, match="missing.md"):
         owner._select_active_sources(requested, "both")
-    with pytest.raises(IngestError, match="删除链路尚未迁移"):
-        owner.scan_sources()
+    factory.files.update_map([Mapping(original=str(root / "a.md"), relative="a.md")])
+    assert owner.scan_sources() == scan.ScanResult([], [], [a, b], ["zzz"], ["zzz"])
+    with factory.snapshot() as read:
+        assert read.sources.get("zzz").exists_status == "deleted"
+        assert read.sources.get(a).exists_status == "active"
+    assert (root / "a.md").read_bytes() == b"x"
+    assert factory.files.mapping(relative="a.md")[0].original == str(root / "a.md")
 
 
 def test_sqlite_factory_differential_scan_and_budget(tmp_path):
@@ -631,11 +653,16 @@ def test_failed_scope_precedes_scan_and_unmigrated_paths_fail_closed(tmp_path):
     factory.progress.assert_not_called()
     for name, args in (
         ("_update_graph_for_source", (None, "")), ("_update_rag_for_source", (None, "")),
-        ("_build_entity_vectors_for_source", (sid, "hash")), ("_delete_document", (sid,)),
-        ("_delete_source_data", (sid,)), ("_delete_graph_for_source", (sid,)),
-        ("_delete_rag_for_source", (sid,)), ("_get_rag_engine", ()),
+        ("_build_entity_vectors_for_source", (sid, "hash")), ("_get_rag_engine", ()),
     ):
         with pytest.raises(IngestError, match="尚未迁移"):
             getattr(owner, name)(*args)
+    for name in ("_delete_document", "_delete_source_data"):
+        with pytest.raises(IngestError, match="仅扫描端口.*Factory 与配置后端不一致"):
+            getattr(owner, name)(sid)
+    for name in ("_delete_graph_for_source", "_delete_rag_for_source"):
+        with pytest.raises(IngestError, match="禁止单独删除"):
+            getattr(owner, name)(sid)
+    assert path.read_bytes() == b"changed"
     with pytest.raises(IngestError, match="尚未迁移"):
         owner._refresh_graph_meta(changed=True)

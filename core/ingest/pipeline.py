@@ -19,7 +19,7 @@ from core.documents import FileMapStore
 from core.ingest.scan import ScanResult, _SourceRecord
 from core.ingest.graph_repository import validate_factory
 from core.common import elapsed_ms as _elapsed_ms
-from core.documents.paths import _resolve_external_dir
+from core.documents.paths import _path_key, _resolve_external_dir
 
 from core.ingest import scan, delete, graph_build, rag_build, sources, state, prompt
 from core.documents.errors import DocumentContentConflictError, IngestError, SourceChangedDuringIngest
@@ -157,8 +157,11 @@ class Ingestor:
             }
 
             newly_deleted = set(scanned.newly_deleted_source_ids)
-            for source_id in scanned.deleted_source_ids if self._factory is None else ():
+            deleted_paths = set()
+            for source_id in scanned.deleted_source_ids:
                 relative_path = self._source_relative_path(source_id)
+                if self._factory is not None and requested_paths is not None:
+                    deleted_paths.add(_path_key(relative_path))
                 try:
                     graph_changed, rag_changed = self._delete_source_data(source_id)
                     if source_id in newly_deleted or graph_changed or rag_changed:
@@ -171,6 +174,8 @@ class Ingestor:
                             }
                         )
                 except Exception as exc:
+                    if self._factory is not None and isinstance(exc, (StorageError, DocumentContentConflictError)):
+                        raise
                     result["processed"] += 1
                     result["failed"] += 1
                     result["details"].append(
@@ -182,6 +187,10 @@ class Ingestor:
                         }
                     )
 
+            if deleted_paths:
+                requested_paths = self._normalize_requested_paths(
+                    [path for path in requested_paths if _path_key(path) not in deleted_paths]
+                )
             records = self._select_active_sources(
                 requested_paths,
                 mode,
@@ -298,11 +307,9 @@ class Ingestor:
         return self._delete_document(source_id)
 
     def _delete_document(self, source_id: str) -> dict[str, Any]:
-        self._require_lite("删除")
         return delete.delete_document(self, source_id)
 
     def _delete_source_file(self, relative_path: str) -> None:
-        self._require_lite("删除")
         return delete._delete_source_file(self, relative_path)
 
     def _normalize_requested_paths(self, paths: Sequence[Path | str] | None) -> set[str] | None:
@@ -356,15 +363,16 @@ class Ingestor:
         return rag_build._build_entity_vectors_for_source(self, source_id, content_hash)
 
     def _delete_source_data(self, source_id: str) -> tuple[bool, bool]:
-        self._require_lite("删除")
         return delete._delete_source_data(self, source_id)
 
     def _delete_graph_for_source(self, source_id: str) -> bool:
-        self._require_lite("删除")
+        if self._factory is not None:
+            raise IngestError("Factory 禁止单独删除图谱，请使用 _delete_source_data")
         return delete._delete_graph_for_source(self, source_id)
 
     def _delete_rag_for_source(self, source_id: str) -> bool:
-        self._require_lite("删除")
+        if self._factory is not None:
+            raise IngestError("Factory 禁止单独删除 RAG，请使用 _delete_source_data")
         return delete._delete_rag_for_source(self, source_id)
 
     def _replace_rag_vectors_with_recovery(self, rag_engine: RAGEngine, remove_ids: Sequence[int], add_ids: Sequence[int], vectors: np.ndarray) -> None:

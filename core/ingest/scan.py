@@ -35,25 +35,38 @@ class _SourceRecord:
     graph_status: str
     rag_status: str
 
+def _cleanup_rows(owner):
+    if owner._factory is not None:
+        from core.storage.contracts.repository import SourceFilter
+        from .graph_repository import validate_factory
+
+        validate_factory(owner._factory, owner.settings)
+        with owner._factory.snapshot() as read:
+            return [dict(source_id=r.source_id, relative_path=r.relative_path, original_path=r.original_path,
+                         library_path=r.library_path, source_uri=r.source_uri, exists_status=r.exists_status)
+                    for r in read.sources.stream(SourceFilter())]
+    with closing(connect_sources(owner.paths)) as connection:
+        return connection.execute("""
+            SELECT source_id, relative_path, original_path, library_path,
+                   source_uri, exists_status FROM sources
+        """).fetchall()
+
+
+def _mappings(owner):
+    if owner._factory is not None:
+        from core.documents.file_map import FileMapStore
+        return FileMapStore.load_existing(owner.external_dir / "file_map.json")
+    return owner.file_map.list()
+
+
 def cleanup_orphaned_sources(
     self, *, remove_unmapped: bool = False,
 ) -> tuple[list[str], list[str]]:
     """Remove derived files whose original source no longer exists."""
 
-    if self._factory is not None:
-        raise IngestError("Heavy 删除链路尚未迁移")
     with self._write_lock:
-        connection = connect_sources(self.paths)
-        try:
-            rows = connection.execute(
-                """
-                SELECT source_id, relative_path, original_path, library_path,
-                       source_uri, exists_status FROM sources
-                """
-            ).fetchall()
-        finally:
-            connection.close()
-        mapped_paths = {_path_key(item.markdown_path) for item in self.file_map.list()}
+        rows = _cleanup_rows(self)
+        mapped_paths = {_path_key(item.markdown_path) for item in _mappings(self)}
         newly_deleted_ids: list[str] = []
         removed_paths: list[str] = []
         for row in rows:
@@ -79,7 +92,7 @@ def cleanup_orphaned_sources(
                 self._delete_source_data(row["source_id"])
                 removed_paths.append(row["library_path"] or row["relative_path"])
 
-        mappings = self.file_map.list()
+        mappings = _mappings(self)
         for mapping in mappings:
             original = mapping.original_path
             # Source sync writes its URI mapping before registering metadata.
@@ -88,21 +101,27 @@ def cleanup_orphaned_sources(
             if Path(original).is_file():
                 continue
             self._delete_source_file(mapping.markdown_path)
-            self.file_map.delete_by_markdown(mapping.markdown_path)
+            if self._factory is not None:
+                from .delete_repository import remove_map
+                remove_map(self._factory, mapping.markdown_path)
+            else:
+                self.file_map.delete_by_markdown(mapping.markdown_path)
             removed_paths.append(mapping.markdown_path)
 
         if remove_unmapped:
-            tracked = {_path_key(item.markdown_path) for item in self.file_map.list()} if removed_paths else {_path_key(item.markdown_path) for item in mappings}
+            tracked = {_path_key(item.markdown_path) for item in (_mappings(self) if removed_paths else mappings)}
             tracked.update(
                 _path_key(row["relative_path"]) for row in rows
                 if row["exists_status"] == "active" and row["source_id"] not in newly_deleted_ids
             )
-            for path in self.external_dir.rglob("*"):
-                if path.is_file() and path.suffix.casefold() == ".md":
-                    relative = path.relative_to(self.external_dir).as_posix()
-                    if _path_key(relative) not in tracked:
-                        self._delete_source_file(relative)
-                        removed_paths.append(relative)
+            candidates = _walk_markdown(self.external_dir) if self._factory is not None else (
+                path.relative_to(self.external_dir).as_posix() for path in self.external_dir.rglob("*")
+                if path.is_file() and path.suffix.casefold() == ".md"
+            )
+            for relative in candidates:
+                if _path_key(relative) not in tracked:
+                    self._delete_source_file(relative)
+                    removed_paths.append(relative)
         return newly_deleted_ids, removed_paths
 
 _SCAN_SCHEMA = """

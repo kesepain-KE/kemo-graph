@@ -14,6 +14,9 @@ def delete_document(self, source_id: str) -> dict[str, Any]:
         raise ValueError("source_id 必须是非空字符串")
     source_id = source_id.strip()
     with self._write_lock:
+        if self._factory is not None:
+            from .delete_repository import delete_document
+            return delete_document(self, source_id)
         connection = connect_sources(self.paths)
         try:
             row = connection.execute(
@@ -72,9 +75,16 @@ def delete_document(self, source_id: str) -> dict[str, Any]:
         return result
 
 def _delete_source_file(self, relative_path: str) -> None:
+    if self._factory is not None:
+        from .delete_repository import delete_file
+        return delete_file(self, relative_path)
     _safe_source_path(self.external_dir, relative_path).unlink(missing_ok=True)
 
 def _delete_source_data(self, source_id: str) -> tuple[bool, bool]:
+    if self._factory is not None:
+        from .delete_repository import delete_source_data
+        with self._write_lock:
+            return delete_source_data(self, source_id)
     graph_changed = self._delete_graph_for_source(source_id)
     rag_changed = self._delete_rag_for_source(source_id)
     connection = connect_sources(self.paths)
