@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 from uuid import uuid4
+from core.common.time import parse_iso
 from core.storage import connect_sources
 from core.storage import initialize_databases
 from core.ingest import Ingestor
@@ -613,9 +614,9 @@ def _normalize_timestamp(value: Any) -> str:
 def _parse_timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
-    text = value.strip().replace("Z", "+00:00")
+    text = value.strip()
     try:
-        parsed = datetime.fromisoformat(text)
+        parsed = parse_iso(text)
     except ValueError as exc:
         raise ExternalSourceSyncError("updated_at 不是合法 ISO 8601 时间") from exc
     if parsed.tzinfo is None:

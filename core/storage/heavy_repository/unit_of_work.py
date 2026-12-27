@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import timezone
 import os
 from pathlib import Path
 
@@ -12,7 +12,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
-from core.common.time import now_iso
+from core.common.time import now_iso, parse_iso
 from core.settings import AppConfig
 from core.storage.contracts import digest
 from core.storage.contracts.repository import JSON, UTC, Boundary, Pin, Revisions, Space, StorageError
@@ -38,7 +38,7 @@ class _Discard(Exception):
 
 
 def _utc(at: UTC | None) -> UTC:
-    instant = datetime.fromisoformat(now_iso() if at is None else at)
+    instant = parse_iso(now_iso() if at is None else at)
     if instant.tzinfo is None:
         raise ValueError("at 必须包含时区")
     return instant.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")

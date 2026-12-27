@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from core.common.time import parse_iso
 from core.settings import AppConfig
 from core.settings import load_config
 from core.storage import get_database_paths
@@ -240,7 +241,7 @@ def _read_valid_cache(
         cache_key, document_id, score_text, cached_at_text = parts
         try:
             score = float(score_text)
-            cached_at = datetime.fromisoformat(cached_at_text)
+            cached_at = parse_iso(cached_at_text)
             if cached_at.tzinfo is None:
                 cached_at = cached_at.replace(tzinfo=timezone.utc)
         except (TypeError, ValueError):

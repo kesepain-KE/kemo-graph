@@ -164,8 +164,14 @@ class _AdjacencyReads(_GraphRead):
                     rows = merge(best, *streams, key=itemgetter("edge_id"))
                     best = tuple(islice(rows, limit))
         except StorageError as exc:
-            if getattr(exc.__cause__, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
-                raise StorageError("诱导边读取超时或被中断") from exc.__cause__
+            cause = exc.__cause__
+            if hasattr(sqlite3, "SQLITE_INTERRUPT"):
+                interrupted = getattr(cause, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT
+            else:
+                # Python 3.10 没有 SQLite 错误码，只识别驱动的精确中断错误。
+                interrupted = isinstance(cause, sqlite3.OperationalError) and cause.args == ("interrupted",)
+            if interrupted:
+                raise StorageError("诱导边读取超时或被中断") from cause
             raise
         return tuple(Edge(**row) for row in best)
 

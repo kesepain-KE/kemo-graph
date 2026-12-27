@@ -6,6 +6,8 @@ import math
 import re
 import sqlite3
 
+from core.common.time import parse_iso
+
 _TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
                         r"(?:[.][0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
 _TRANSITIONS = {
@@ -20,7 +22,7 @@ def utc(value: str) -> str:
     if not isinstance(value, str) or not _TIMESTAMP.fullmatch(value):
         raise ValueError("时间必须是带时区的 ISO 8601 日期时间，最多六位小数")
     try:
-        date = datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+        date = parse_iso(value).astimezone(timezone.utc)
     except (OverflowError, ValueError) as exc:
         raise ValueError("无效时间") from exc
     return date.isoformat(timespec="microseconds").replace("+00:00", "Z")

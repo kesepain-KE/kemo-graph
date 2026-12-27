@@ -18,6 +18,7 @@ from core.storage.lite_repository.cache import LiteCacheRepository
 from core.storage.paths import get_database_paths
 from core.storage.portable import resolve_store_paths
 from provider.rerank_repository import RerankRepository
+from compat import sqlite_snapshot
 
 REV = Revisions("store", 1, 2, 3, 4)
 
@@ -159,7 +160,7 @@ def snapshot(root):
                 sidecars.update(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
                 # chunk_short 不支持 iterdump 全表扫描；通过 SQLite 导出含已提交 WAL 的可见页。
                 with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                    state[key] = (state[key], hashlib.sha256(db.serialize()).digest())
+                    state[key] = (state[key], hashlib.sha256(sqlite_snapshot(db)).digest())
     return state
 
 

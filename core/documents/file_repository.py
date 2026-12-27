@@ -4,12 +4,12 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 import hashlib
-import ntpath
 import os
 from pathlib import Path
 import stat
 
 from core.common import sha256_of, validated_path, write_bytes_atomic
+from core.common.windows import isreserved
 from core.storage.contracts.repository import Ids, Mapping, Stamp, StorageError
 from core.storage.locks import get_knowledge_base_lock
 
@@ -43,7 +43,7 @@ def _relative(value: str) -> str:
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise ValueError("无效的相对路径")
     value = value.replace("\\", "/")
-    if ":" in value or any(part in ("", ".", "..") or ntpath.isreserved(part) for part in value.split("/")):
+    if ":" in value or any(part in ("", ".", "..") or isreserved(part) for part in value.split("/")):
         raise ValueError("需要规范的库内相对路径")
     if value.split("/")[0].casefold() == "file_map.json":
         raise ValueError("映射文件只能通过映射接口访问")

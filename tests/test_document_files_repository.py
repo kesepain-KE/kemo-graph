@@ -1,11 +1,13 @@
 import hashlib
 from inspect import signature
+import ntpath
 import os
 from pathlib import Path
 from typing import get_protocol_members
 
 import pytest
 
+from core.common.windows import isreserved
 from core.documents.file_map import FileMapStore
 from core.documents.file_repository import LiteDocumentFiles
 from core.storage.contracts.repository import DocumentFiles, Mapping, StorageError
@@ -31,6 +33,18 @@ def test_signatures():
     for name in names:
         assert signature(getattr(LiteDocumentFiles, name), eval_str=True) == signature(
             getattr(DocumentFiles, name), eval_str=True)
+
+
+def test_reserved_paths_without_native_api(monkeypatch):
+    monkeypatch.delattr(ntpath, "isreserved", raising=False)
+    for name in ("con.txt", "PrN .md", "AUX", "nul", "CONIN$", "conout$.log", "end.", "end ",
+                 "a:b:c", "a?b", "x" + chr(31)):
+        assert isreserved(f"C:/root/{name}/normal.md")
+    for prefix in ("COM", "lpt"):
+        for digit in "123456789¹²³":
+            assert isreserved(f"{prefix}{digit}.txt")
+    for name in (".", "..", ".txt", "com0", "lpt10", "COM⁴", "console.txt", "//?/UNC/s/NUL/file"):
+        assert not isreserved(name)
 
 
 def test_stamp_hash_guard_and_atomic_failure(files, root, monkeypatch):

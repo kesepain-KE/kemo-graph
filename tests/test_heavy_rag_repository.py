@@ -19,6 +19,7 @@ from typing import get_protocol_members
 import pytest
 from psycopg.pq import TransactionStatus
 
+from core.common.time import parse_iso
 from core.settings import AppConfig
 from core.storage.chunk_search import _source_time
 from core.storage.contracts import VECTOR_KEYS
@@ -55,7 +56,7 @@ def embedding(owner, vector=(1, 2), summary=None):
 
 def _instant(value):
     try:
-        return datetime.fromisoformat(value).astimezone(timezone.utc).isoformat()
+        return parse_iso(value).astimezone(timezone.utc).isoformat()
     except (TypeError, ValueError, OverflowError):
         return None
 
@@ -63,7 +64,7 @@ def _instant(value):
 def _dict(cur, values):
     row = dict(zip((d[0] for d in cur.description), values, strict=True))
     if row.get("source_time"):
-        row["source_time"] = datetime.fromisoformat(row["source_time"])
+        row["source_time"] = parse_iso(row["source_time"])
     return row
 
 
@@ -380,7 +381,7 @@ def test_lexical_sql_time_first_per_source_ascii_nul_and_page(repo):
     assert [r.chunk_id for r in repo.lexical("aBc_%", 9, source="a")] == ["a2", "a1"]
     assert not repo.lexical("ä", 2) and not repo.lexical("'%", 2)
     assert [r.vector_id for r in repo.lexical("中", 4, embedded=True)] == [1]
-    window = EvidenceFilter(since=datetime.fromisoformat(START), until=datetime.fromisoformat(END))
+    window = EvidenceFilter(since=parse_iso(START), until=parse_iso(END))
     db = repo._tx.db
     db.calls.clear()
     page = repo.lexical("中文", 2, evidence=window)

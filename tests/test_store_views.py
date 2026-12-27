@@ -16,6 +16,7 @@ from core.service.federation import initialize_store
 from core.settings import AppConfig
 from core.storage import connect_sources
 from core.storage.portable.paths import resolve_store_paths
+from compat import sqlite_snapshot
 
 API = "/api/v1"
 
@@ -87,7 +88,7 @@ def snapshot(root):
             sidecars.update(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
             # 主文件不含尚未 checkpoint 的提交，另核对 SQLite 读到的完整镜像。
             with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                state[key] = (state[key], hashlib.sha256(db.serialize()).hexdigest())
+                state[key] = (state[key], hashlib.sha256(sqlite_snapshot(db)).hexdigest())
     return state
 
 

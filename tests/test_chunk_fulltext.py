@@ -197,7 +197,8 @@ def test_old_portable_and_interrupted_migration(tmp_path):
         db.set_authorizer(interrupt)
         with pytest.raises(sqlite3.DatabaseError, match="authorized"):
             prepare_chunk_search(db)
-        db.set_authorizer(None)
+        # 3.10 不支持用 None 取消授权回调；后续检查在同一连接上放行。
+        db.set_authorizer(lambda *args: sqlite3.SQLITE_OK)
         assert not db.in_transaction and index_state(db) == (False,False)
         assert not db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'chunk_trigram%'").fetchall()
     initialize_databases(tmp_path, AppConfig())

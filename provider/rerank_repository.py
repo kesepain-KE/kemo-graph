@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 
 from core.common import write_bytes_atomic
+from core.common.time import parse_iso
 from core.storage.contracts import digest
 from core.storage.contracts.repository import Ids, Rank, StorageError
 
@@ -81,7 +82,7 @@ class RerankRepository:
             try:
                 _, doc, score_text, timestamp = line.decode().rstrip("\r\n").split("\t")
                 score = float(score_text)
-                when = datetime.fromisoformat(timestamp)
+                when = parse_iso(timestamp)
                 if when.tzinfo is None:
                     when = when.replace(tzinfo=timezone.utc)
                 age = now - when

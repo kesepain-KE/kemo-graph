@@ -9,6 +9,7 @@ import re
 import sqlite3
 from typing import Protocol
 
+from core.common.time import parse_iso
 from core.storage.chunk_index import index_state, short_token
 from core.storage.connections import connect_rag
 from core.storage.fulltext import compile_fulltext
@@ -33,7 +34,7 @@ def _source_time(updated, modified):
         if not isinstance(value, str):
             continue
         try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            parsed = parse_iso(value)
             if parsed.tzinfo is not None:
                 return field, parsed.astimezone(timezone.utc)
         except (ValueError, OverflowError):
@@ -107,8 +108,19 @@ class _LiteSearch:
         where = ["instr(lower(c.content),lower(:literal))>0"]
         if index:
             table, params["expression"] = index
-            tables = f"{table} CROSS JOIN chunks c ON c.rowid={table}.rowid"
-            where.append(f"{table} MATCH :expression")
+            if table == "chunk_trigram" and sqlite3.sqlite_version_info < (3, 48, 0):
+                # 旧版 trigram 遇 NUL 停止分词。短词索引按字节编码，补回含 NUL
+                # 的行，去重后仍按原文核对；辅助索引失效时只能直接核对原文。
+                if self.auxiliary:
+                    params["nul"] = short_token("\0")
+                    tables = """(
+                        SELECT rowid AS rid FROM chunk_trigram WHERE chunk_trigram MATCH :expression
+                        UNION SELECT rowid FROM chunk_short WHERE chunk_short MATCH :nul
+                        ORDER BY rid
+                    ) hits CROSS JOIN chunks c ON c.rowid=hits.rid"""
+            else:
+                tables = f"{table} CROSS JOIN chunks c ON c.rowid={table}.rowid"
+                where.append(f"{table} MATCH :expression")
         if source_id is not None:
             where.append("c.source_id=:source")
             params["source"] = source_id

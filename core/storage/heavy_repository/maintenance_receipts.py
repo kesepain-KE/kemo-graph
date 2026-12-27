@@ -47,7 +47,8 @@ def canonical(data):
 
 
 def regular(path):
-    if (path.resolve() != path or path.is_symlink() or path.is_junction()
+    junction_check = getattr(path, "is_junction", None)
+    if (path.resolve() != path or path.is_symlink() or bool(junction_check and junction_check())
             or not path.is_file() or path.stat().st_nlink != 1):
         raise ValueError("维护产物必须是独立普通文件")
     return path
@@ -79,7 +80,8 @@ def documents(root, control, destination=None):
     while pending:
         control.check()
         path, depth = pending.pop()
-        if path.is_symlink() or path.is_junction() or path.resolve() != path:
+        junction_check = getattr(path, "is_junction", None)
+        if path.is_symlink() or bool(junction_check and junction_check()) or path.resolve() != path:
             raise ValueError("受管文件不允许链接")
         if not path.exists() and not depth:
             continue

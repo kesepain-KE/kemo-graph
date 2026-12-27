@@ -4,14 +4,14 @@ from __future__ import annotations
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import timezone
 from itertools import count
 from pathlib import Path
 import sqlite3
 from threading import get_ident
 from time import monotonic
 
-from core.common.time import now_iso
+from core.common.time import now_iso, parse_iso
 from core.settings import AppConfig
 from core.storage.contracts import require_lite
 from core.storage.contracts.repository import (
@@ -27,7 +27,7 @@ from .sources import LiteSourceRepository
 
 
 def _utc(at: UTC | None) -> UTC:
-    instant = datetime.fromisoformat(now_iso() if at is None else at)
+    instant = parse_iso(now_iso() if at is None else at)
     if instant.tzinfo is None:
         raise ValueError("at 必须包含时区")
     return instant.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")

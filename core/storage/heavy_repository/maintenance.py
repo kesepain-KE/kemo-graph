@@ -825,7 +825,8 @@ class HeavyMaintenancePort:
                         raise StorageError("周期结果登记冲突")
                 return result
             except (control.Cancelled, TimeoutError) as exc:
-                exc.add_note(f"{key} 结果未记，须先核对副作用")
+                if hasattr(exc, "add_note"):
+                    exc.add_note(f"{key} 结果未记，须先核对副作用")
                 raise
             except Exception as exc:
                 raise StorageError(f"{key} 动作结果未确认，须先核对副作用") from exc

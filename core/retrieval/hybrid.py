@@ -1,6 +1,6 @@
 from __future__ import annotations
 from contextlib import closing, contextmanager
-from concurrent.futures import FIRST_EXCEPTION, wait
+from concurrent.futures import FIRST_EXCEPTION, TimeoutError as FuturesTimeoutError, wait
 from inspect import getattr_static
 from threading import BoundedSemaphore
 from time import monotonic
@@ -20,6 +20,21 @@ from core.retrieval.execution import HYBRID_POOL, query_capacity
 
 class HybridConfigurationError(RuntimeError):
     """Graph 与 RAG 引擎不属于同一知识库。"""
+
+
+def _result_with_timeout(future, timeout):
+    try:
+        return future.result(timeout=timeout)
+    except FuturesTimeoutError:
+        # Python 3.11+ aliases concurrent.futures.TimeoutError to the built-in
+        # class; keep a worker-raised TimeoutError unchanged while normalizing
+        # only the Future.result deadline expiration.
+        if future.done():
+            worker_error = future.exception()
+            if worker_error is not None and isinstance(worker_error, TimeoutError):
+                raise
+        raise TimeoutError("混合检索超时") from None
+
 
 class HybridEngine:
     """并行召回候选与有限图节点，只增强交集内的候选。"""
@@ -106,7 +121,8 @@ class HybridEngine:
                 return future
 
             try:
-                prepared = submit(self.rag_engine.prepare_query).result(timeout=remaining())
+                prepared = _result_with_timeout(
+                    submit(self.rag_engine.prepare_query), remaining())
                 # 只等待先提交的任务：实体 → 图 → 候选加权，共用同一截止时间。
                 def search_entities(text):
                     hits = self.rag_engine.search_entities(text, prepared_query=prepared, **pinned)
@@ -123,7 +139,7 @@ class HybridEngine:
                 entities = submit(search_entities)
 
                 def vector_candidates():
-                    for hit in entities.result(timeout=remaining()):
+                    for hit in _result_with_timeout(entities, remaining()):
                         yield hit["node_id"]
 
                 graph = submit(
@@ -134,7 +150,7 @@ class HybridEngine:
                 )
 
                 def weights(candidates: set[str]) -> dict[str, float]:
-                    result = graph.result(timeout=remaining())
+                    result = _result_with_timeout(graph, remaining())
                     nodes = {
                         node["node_id"]
                         for field in ("hit_nodes", "expanded_nodes")

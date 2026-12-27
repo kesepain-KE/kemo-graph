@@ -55,9 +55,13 @@ def connection(path: Path, deadline: float, *, write: bool = False,
     remaining(deadline)
     try:
         uri = path.as_uri() + "?mode=rw" if write else _read_uri(path, portable, probe)
+        # 3.12+ 显式沿用旧事务控制；3.10/3.11 默认即此模式。两者都用
+        # isolation_level=None 禁止隐式 BEGIN，保留下方显式事务的提交和回滚。
+        connect_kwargs = {}
+        if hasattr(sqlite3, "LEGACY_TRANSACTION_CONTROL"):
+            connect_kwargs["autocommit"] = sqlite3.LEGACY_TRANSACTION_CONTROL
         with closing(sqlite3.connect(uri, uri=True, isolation_level=None,
-                                     autocommit=sqlite3.LEGACY_TRANSACTION_CONTROL,
-                                     timeout=min(5.0, remaining(deadline)))) as db:
+                                     timeout=min(5.0, remaining(deadline)), **connect_kwargs)) as db:
             db.row_factory = sqlite3.Row
             db.set_progress_handler(lambda: monotonic() >= deadline, 1000)
             db.execute("PRAGMA foreign_keys=ON").close()

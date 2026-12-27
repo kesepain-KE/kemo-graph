@@ -47,6 +47,10 @@ def _watch(monkeypatch, root):
             return opener(file, mode, *args, **kwargs)
         return tracked
 
+    # Python 3.10 的 Path.open 通过 accessor 调用预先绑定的 io.open。
+    accessor = getattr(Path, "_accessor", None)
+    if accessor is not None and accessor.open is io.open:
+        monkeypatch.setattr(accessor, "open", instrument(accessor.open))
     monkeypatch.setattr(io, "open", instrument(io.open))
     monkeypatch.setattr(builtins, "open", instrument(builtins.open))
     return reads

@@ -1,7 +1,6 @@
 """仅在 pytest 临时根验证 B0 Lite RAG。"""
 from contextlib import closing
 from dataclasses import replace
-from datetime import datetime
 from hashlib import sha256
 from inspect import signature
 import sqlite3
@@ -10,6 +9,7 @@ from typing import get_protocol_members
 
 import pytest
 
+from core.common.time import parse_iso
 from core.settings import AppConfig
 from core.storage.contracts.repository import (
     Chunk, Delta, Embedding, EvidenceFilter, Link, RagRepository, RevisionChanged, Space, StorageError,
@@ -196,7 +196,7 @@ def test_lexical(store, tmp_path):
         assert [(h.chunk_id, h.time_basis) for h in hits] == [
             ("a2", "unknown"), ("b", "origin_modified_at"), ("c", "source_updated_at")]
         assert hits[0].source_time is None
-        window = EvidenceFilter(since=datetime.fromisoformat(start), until=datetime.fromisoformat(end))
+        window = EvidenceFilter(since=parse_iso(start), until=parse_iso(end))
         assert rag.lexical("图", 2, evidence=window) == hits[:2]
         assert rag.lexical("图", 1, 1, evidence=window) == hits[1:2]
         assert rag.lexical("图", 3, evidence=replace(window, include_unknown=False)) == hits[1:2]

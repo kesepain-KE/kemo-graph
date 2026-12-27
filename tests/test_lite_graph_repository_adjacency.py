@@ -235,7 +235,12 @@ def test_induced_deadline_interrupts_sparse_hub(hub, monkeypatch):
         ))
         with pytest.raises(StorageError, match="超时") as failure:
             g.induced(["hub", "n3999"], 1)
-        assert failure.value.__cause__.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+        cause = failure.value.__cause__
+        assert isinstance(cause, sqlite3.OperationalError)
+        if hasattr(sqlite3, "SQLITE_INTERRUPT"):
+            assert cause.sqlite_errorcode == sqlite3.SQLITE_INTERRUPT
+        else:
+            assert cause.args == ("interrupted",)
 
 
 def test_patterns_mentions_fallback_and_scope(timed, root):

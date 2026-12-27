@@ -1,6 +1,5 @@
 """只允许显式 opt-in 的本机 PG18 scratch；不连接 Qdrant，不输出连接配置。"""
 from dataclasses import replace
-from datetime import datetime
 from hashlib import sha256
 from math import fsum
 import os
@@ -12,6 +11,7 @@ from psycopg.conninfo import conninfo_to_dict
 from psycopg.pq import TransactionStatus
 import pytest
 
+from core.common.time import parse_iso
 from core.settings import AppConfig
 from core.storage.contracts import VECTOR_KEYS
 from core.storage.contracts.repository import (
@@ -91,7 +91,7 @@ def test_pg18_parent_evidence_time_window_and_weak_paths(live):
         assert tx.rag.anchors(["c", "p", "doc"], ["n"]) == {"c": 1, "p": .5}
         assert [(b.chunk_id, b.weight) for b in tx.rag.all_anchors(["n"], 1)] == [
             ("c", 1), ("doc", .1), ("p", .5)]
-        window = EvidenceFilter(since=datetime.fromisoformat(START), until=datetime.fromisoformat(END))
+        window = EvidenceFilter(since=parse_iso(START), until=parse_iso(END))
         hits = tx.rag.lexical("abc_%", 3, evidence=window)
         assert [(r.chunk_id, r.time_basis, r.source_time) for r in hits] == [
             ("c", "origin_modified_at", window.since), ("u", "unknown", None)]
