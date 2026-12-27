@@ -11,9 +11,11 @@ from typing import Any, Iterator, Mapping, Sequence
 from core.settings import AppConfig
 from core.common.cache import READ_CACHE, databases_revision, files_revision
 from core.storage import DatabasePaths
+from core.storage.connections import rag_evidence_columns
 from core.storage import connect_graph, connect_rag, connect_sources
+from core.storage.facts import has_facts, now_utc
 
-CACHE_FORMAT_VERSION = "4"
+CACHE_FORMAT_VERSION = "5"
 
 _KEY_LOCKS: dict[tuple[Path, str], tuple[threading.RLock, int]] = {}
 
@@ -42,6 +44,7 @@ def search_config_hash(settings: AppConfig) -> str:
         "default_top_k": settings.default_top_k,
         "rerank_top_n": settings.rerank_top_n,
         "graph_path_limit": settings.graph_path_limit,
+        "graph_traversal": settings.graph_traversal.model_dump(mode="json"),
         "hybrid_enhancement_factor": settings.hybrid_enhancement_factor,
         "entity_extraction": settings.entity_extraction.model_dump(mode="json"),
         "models": settings.models.model_dump(mode="json"),
@@ -67,10 +70,29 @@ def compute_state_hash(paths: DatabasePaths, settings: AppConfig) -> str:
         databases = databases_revision(paths.sources_db, paths.graph_db, paths.rag_db)
         return None if databases is None else (databases, files_revision(paths.graph_meta, paths.rag_meta))
 
-    return READ_CACHE.get_or_load(
+    state = READ_CACHE.get_or_load(
         ("search-state", str(paths.data_dir.resolve()), search_config_hash(settings)),
         revision, lambda: _compute_state_hash_uncached(paths, settings),
     )
+
+    # A time boundary may pass with no file change. Seek both endpoints and both ID heads.
+    if paths.graph_db.is_file():
+        connection = connect_graph(paths)
+        try:
+            if has_facts(connection):
+                bounds = connection.execute("""
+                    SELECT (SELECT max(valid_from) FROM fact_versions
+                            WHERE status='current' AND valid_from<=:now),
+                           (SELECT max(valid_until) FROM fact_versions
+                            WHERE status='current' AND valid_until<=:now),
+                           (SELECT max(fact_id) FROM fact_versions),
+                           (SELECT max(event_id) FROM fact_status_events)
+                """, {"now": now_utc()}).fetchone()
+                state = hashlib.sha256((state + repr(tuple(bounds))).encode()).hexdigest()
+        finally:
+            connection.close()
+    return state
+
 
 def _compute_state_hash_uncached(paths: DatabasePaths, settings: AppConfig) -> str:
 
@@ -101,6 +123,11 @@ def _compute_state_hash_uncached(paths: DatabasePaths, settings: AppConfig) -> s
     if paths.graph_db.is_file():
         connection = connect_graph(paths)
         try:
+            # The bounded matcher can use an already-built node index, never builds it on read.
+            if not paths.read_only and connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='node_text_fts'"
+            ).fetchone():
+                _feed_digest(digest, "node_text_fts")
             graph_queries = (
                 (
                     "nodes",
@@ -159,20 +186,24 @@ def _compute_state_hash_uncached(paths: DatabasePaths, settings: AppConfig) -> s
     if paths.rag_db.is_file():
         connection = connect_rag(paths)
         try:
+            chunks, links = rag_evidence_columns(connection)
+            position = ("section_id", "char_start", "char_end", "evidence_type", "confidence")
+            chunk_scope = "".join(f", {col}" for col in (*position, "content_hash", "source_ranges") if col in chunks)
+            link_scope = "".join(f", {col}" for col in (*position, "weight", "evidence_text") if col in links)
             rag_queries = (
                 (
                     "chunks",
-                    """
+                    f"""
                     SELECT chunk_id, source_id, chunk_index, token_count,
                            granularity, parent_chunk_id, token_start, token_end,
-                           created_at
+                           created_at{chunk_scope}
                     FROM chunks ORDER BY chunk_id
                     """,
                 ),
                 (
                     "chunk_nodes",
-                    """
-                    SELECT chunk_id, node_id
+                    f"""
+                    SELECT chunk_id, node_id{link_scope}
                     FROM chunk_nodes ORDER BY chunk_id, node_id
                     """,
                 ),

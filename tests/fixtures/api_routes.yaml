@@ -112,6 +112,22 @@
   methods:
   - POST
   name: post_import
+- path: /api/v1/facts
+  methods:
+  - POST
+  name: create_fact
+- path: /api/v1/facts
+  methods:
+  - GET
+  name: query_facts
+- path: /api/v1/facts/{fact_id}
+  methods:
+  - PATCH
+  name: change_fact_status
+- path: /api/v1/facts/archive-expired
+  methods:
+  - POST
+  name: archive_expired_facts
 - path: /api/v1/nodes
   methods:
   - POST

@@ -137,6 +137,7 @@ def _delete_rag_for_source(self, source_id: str) -> bool:
     connection = connect_rag(self.paths)
     try:
         connection.execute("BEGIN IMMEDIATE")
+        rag_engine.index.prepare(connection)
         old_vector_ids = [
             int(row["vector_id"])
             for row in connection.execute(

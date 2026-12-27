@@ -1,5 +1,7 @@
 from __future__ import annotations
+import json
 from uuid import uuid4
+from core.graph.evidence import bind_chunks, source_patterns
 from core.documents.chunker.engine import document_chunks
 from core.documents.errors import IngestError
 
@@ -42,12 +44,14 @@ def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
     self._advance_build_step(record.source_id, "rag", "persist", "写入切片与向量")
     chunk_ids = [str(uuid4()) for _ in text_chunks]
     node_ids = self._current_graph_node_ids(record.source_id, record.content_hash)
+    patterns = source_patterns(self.paths, record.source_id, record.content_hash, node_ids)
     rag_engine = self._get_rag_engine()
     rag_engine.ensure_index_consistency()
 
     connection = connect_rag(self.paths)
     try:
         connection.execute("BEGIN IMMEDIATE")
+        rag_engine.index.prepare(connection)
         old_vector_ids = [
             int(row["vector_id"])
             for row in connection.execute(
@@ -58,19 +62,11 @@ def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
         connection.execute(
             "DELETE FROM chunks WHERE source_id = ?", (record.source_id,)
         )
-        existing_vector_spaces = {
-            str(row["vector_space_id"])
-            for row in connection.execute(
-                "SELECT DISTINCT vector_space_id FROM embeddings"
-            ).fetchall()
-        }
-        if vectors and existing_vector_spaces.difference(
-            {embedding_result.vector_space_id}
-        ):
+        retained_space = rag_engine.index.retained_space(connection)
+        if vectors and retained_space and retained_space != embedding_result.vector_space_id:
             raise IngestError(
                 "不能在同一个 FAISS 索引中混用 vector_space_id："
-                f"现有={sorted(existing_vector_spaces)}，"
-                f"新增={embedding_result.vector_space_id}"
+                f"现有={retained_space}，新增={embedding_result.vector_space_id}"
             )
         new_vector_ids: list[int] = []
         for chunk_id, spec, vector in zip(chunk_ids, chunk_specs, vectors, strict=True):
@@ -82,8 +78,10 @@ def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
                     INSERT INTO chunks (
                         chunk_id, source_id, content, chunk_index,
                         token_count, granularity, parent_chunk_id,
-                        token_start, token_end, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        token_start, token_end, created_at,
+                        content_hash, section_id, char_start, char_end, evidence_text,
+                        evidence_type, confidence, source_ranges
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                 (
                     chunk_id,
@@ -96,6 +94,14 @@ def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
                     spec.token_start,
                     spec.token_end,
                     _now_iso(),
+                    record.content_hash,
+                    spec.section_id,
+                    spec.char_start,
+                    spec.char_end,
+                    spec.content if spec.char_start is not None else None,
+                    "direct" if spec.char_start is not None else "fragmented",
+                    1.0 if spec.char_start is not None else None,
+                    json.dumps(spec.source_ranges) if spec.source_ranges is not None else None,
                 ),
             )
             cursor = connection.execute(
@@ -116,14 +122,7 @@ def _update_rag_for_source(self, record: _SourceRecord, text: str) -> None:
                 ),
             )
             new_vector_ids.append(int(cursor.lastrowid))
-        connection.executemany(
-            "INSERT INTO chunk_nodes (chunk_id, node_id) VALUES (?, ?)",
-            [
-                (chunk_id, node_id)
-                for chunk_id in chunk_ids
-                for node_id in sorted(node_ids)
-            ],
-        )
+        bind_chunks(connection, record.source_id, record.content_hash, patterns)
         connection.commit()
     except Exception:
         connection.rollback()
@@ -197,9 +196,10 @@ def _replace_rag_vectors_with_recovery(
     except Exception as replace_error:
         try:
             rebuild_started_at = time.perf_counter()
-            rag_engine.rebuild_index()
+            rag_engine.ensure_index_consistency()
+            rag_engine.refresh_meta()
             self._log_event(
-                "faiss_rebuild",
+                "faiss_replay",
                 f"reason=replace_failed, vectors={len(add_ids)}",
                 _elapsed_ms(rebuild_started_at),
                 level="WARNING",
@@ -225,30 +225,16 @@ def _sync_chunk_nodes_for_source(
         source_connection.close()
     should_link = row is not None and row["rag_hash"] == content_hash
 
+    patterns = source_patterns(self.paths, source_id, content_hash, node_ids) if should_link else {}
     connection = connect_rag(self.paths)
     try:
         connection.execute("BEGIN IMMEDIATE")
-        chunk_ids = [
-            row["chunk_id"]
-            for row in connection.execute(
-                "SELECT chunk_id FROM chunks WHERE source_id = ?", (source_id,)
-            ).fetchall()
-        ]
-        if chunk_ids:
-            placeholders = ",".join("?" for _ in chunk_ids)
-            connection.execute(
-                f"DELETE FROM chunk_nodes WHERE chunk_id IN ({placeholders})",
-                tuple(chunk_ids),
+        connection.execute("""
+            DELETE FROM chunk_nodes WHERE chunk_id IN (
+                SELECT chunk_id FROM chunks WHERE source_id=?
             )
-            if should_link:
-                connection.executemany(
-                    "INSERT INTO chunk_nodes (chunk_id, node_id) VALUES (?, ?)",
-                    [
-                        (chunk_id, node_id)
-                        for chunk_id in chunk_ids
-                        for node_id in sorted(node_ids)
-                    ],
-                )
+        """, (source_id,))
+        bind_chunks(connection, source_id, content_hash, patterns)
         connection.commit()
     except Exception:
         connection.rollback()

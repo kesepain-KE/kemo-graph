@@ -76,6 +76,7 @@ export class WebGpuLayout {
   private settings: ForceSettings;
   private positions: Float32Array<ArrayBuffer>;
   private readonly pinnedData: Float32Array<ArrayBuffer>;
+  private pinnedCount = 0;
   private currentIsA = true;
   private alpha = 1;
   private energy = 0;
@@ -190,6 +191,7 @@ export class WebGpuLayout {
   pin(index: number, x: number, y: number): void {
     if (!this.buffers || index < 0 || index >= this.input.masses.length) return;
     const offset = index * 4;
+    if (this.pinnedData[offset + 2] < 0.5) this.pinnedCount += 1;
     this.pinnedData[offset] = x;
     this.pinnedData[offset + 1] = y;
     this.pinnedData[offset + 2] = 1;
@@ -214,6 +216,7 @@ export class WebGpuLayout {
   unpin(index: number): void {
     if (!this.buffers || index < 0 || index >= this.input.masses.length) return;
     const offset = index * 4;
+    if (this.pinnedData[offset + 2] > 0.5) this.pinnedCount = Math.max(0, this.pinnedCount - 1);
     this.pinnedData[offset + 2] = 0;
     this.device.queue.writeBuffer(
       this.buffers.pinned,
@@ -387,8 +390,10 @@ export class WebGpuLayout {
     const startedAt = performance.now();
     let nextDelay = 0;
     try {
+      const nodeCount = this.input.masses.length;
+      const stepsPerReadback = nodeCount >= 2000 && this.pinnedCount === 0 ? 3 : 1;
       const params = createWebGpuParamsBuffer(
-        this.input.masses.length,
+        nodeCount,
         GRID_WIDTH,
         GRID_HEIGHT,
         MAX_PER_CELL,
@@ -396,23 +401,26 @@ export class WebGpuLayout {
         { ...this.settings, alpha: this.alpha },
       );
       this.device.queue.writeBuffer(this.buffers.params, 0, params);
-      const bindGroup = this.currentIsA ? this.bindGroupAToB : this.bindGroupBToA;
-      const outputPositions = this.currentIsA
-        ? this.buffers.positionsB
-        : this.buffers.positionsA;
-      const outputVelocities = this.currentIsA
-        ? this.buffers.velocitiesB
-        : this.buffers.velocitiesA;
       const encoder = this.device.createCommandEncoder({ label: "graph-force-frame" });
-      const pass = encoder.beginComputePass();
-      pass.setBindGroup(0, bindGroup);
-      pass.setPipeline(this.pipelines.clearGrid);
-      pass.dispatchWorkgroups(Math.ceil(GRID_WIDTH * GRID_HEIGHT / WORKGROUP_SIZE));
-      pass.setPipeline(this.pipelines.binNodes);
-      pass.dispatchWorkgroups(Math.ceil(this.input.masses.length / WORKGROUP_SIZE));
-      pass.setPipeline(this.pipelines.integrate);
-      pass.dispatchWorkgroups(Math.ceil(this.input.masses.length / WORKGROUP_SIZE));
-      pass.end();
+      for (let step = 0; step < stepsPerReadback; step += 1) {
+        const bindGroup = this.currentIsA ? this.bindGroupAToB : this.bindGroupBToA;
+        const pass = encoder.beginComputePass();
+        pass.setBindGroup(0, bindGroup);
+        pass.setPipeline(this.pipelines.clearGrid);
+        pass.dispatchWorkgroups(Math.ceil(GRID_WIDTH * GRID_HEIGHT / WORKGROUP_SIZE));
+        pass.setPipeline(this.pipelines.binNodes);
+        pass.dispatchWorkgroups(Math.ceil(nodeCount / WORKGROUP_SIZE));
+        pass.setPipeline(this.pipelines.integrate);
+        pass.dispatchWorkgroups(Math.ceil(nodeCount / WORKGROUP_SIZE));
+        pass.end();
+        this.currentIsA = !this.currentIsA;
+      }
+      const outputPositions = this.currentIsA
+        ? this.buffers.positionsA
+        : this.buffers.positionsB;
+      const outputVelocities = this.currentIsA
+        ? this.buffers.velocitiesA
+        : this.buffers.velocitiesB;
       const positionsByteLength = this.positions.byteLength;
       encoder.copyBufferToBuffer(outputPositions, 0, this.buffers.readback, 0, positionsByteLength);
       encoder.copyBufferToBuffer(
@@ -423,7 +431,6 @@ export class WebGpuLayout {
         positionsByteLength,
       );
       this.device.queue.submit([encoder.finish()]);
-      this.currentIsA = !this.currentIsA;
       await this.buffers.readback.mapAsync(GPUMapMode.READ);
       if (this.destroyed || this.failed) {
         if (this.buffers.readback.mapState === "mapped") this.buffers.readback.unmap();
@@ -461,8 +468,11 @@ export class WebGpuLayout {
           ? this.settings.stableEnergy * 2 + collisionResult.maxOverlap
           : 0,
       );
-      this.iterations += 1;
-      this.alpha = Math.max(0.02, this.alpha * (1 - this.settings.alphaDecay));
+      this.iterations += stepsPerReadback;
+      this.alpha = Math.max(
+        0.02,
+        this.alpha * ((1 - this.settings.alphaDecay) ** stepsPerReadback),
+      );
       if (this.alpha < 0.08 && this.energy < this.settings.stableEnergy) {
         this.stableFrames += 1;
       } else {

@@ -1,11 +1,15 @@
 from __future__ import annotations
 from core.storage.portable.paths import _assert_initialized_layout
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import asdict
+from time import monotonic
 from pathlib import Path
 from typing import Any, Sequence
 from core.settings import AppConfig, DEFAULT_CONFIG_PATH
 from core.settings import load_config
 from core.service.facade import KnowledgeBaseService
+from core.retrieval.execution import STORE_POOL, RetrievalBusyError, query_capacity
 from core.storage.portable.models import PortableStoreError
 from core.storage.portable.paths import resolve_store_paths, _unique_roots
 from core.storage.portable.manifest import load_store_manifest
@@ -63,6 +67,47 @@ def describe_store(
         "status": status,
     }
 
+def _route(roots: list[Path], query: str, limit: int | None) -> tuple[str, list[Path]]:
+    # 路由不预读清单，避免挂起的网络盘在单库超时边界之外阻塞查询。
+    if limit is None:
+        return "all", roots
+    text = query.casefold()
+    if any(word in text for word in ("所有知识库", "全部知识库", "all stores")):
+        return "all", roots
+    named = [root for root in roots if len(root.name) > 1 and root.name.casefold() in text]
+    if named:
+        return "named", named[:limit]
+    if any(word in text for word in ("记忆", "上次", "之前说", "remember", "memory")):
+        memories = [
+            root for root in roots
+            if "memory" in root.name.casefold() or "记忆" in root.name
+        ]
+        if memories:
+            return "memory", memories[:limit]
+    return "default", roots[:limit]
+
+
+def _run_store(
+    root: Path, query: str, mode: str, settings: AppConfig, config_path: Path | str | None,
+    force: bool, top_k: int | None, graph_depth: int, deadline: float,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    with query_capacity(settings, deadline, embedding=mode != "graph", store=True):
+        manifest = load_store_manifest(root, settings=settings)
+        service = create_store_service(root, settings=settings, config_path=config_path)
+        if monotonic() >= deadline:
+            raise TimeoutError("打开知识库超时")
+        result = _query_store(
+            service, query, mode=mode, force=force, top_k=top_k, graph_depth=graph_depth,
+        )
+        if monotonic() >= deadline:
+            raise TimeoutError("单库查询超时")
+        meta = {
+            "store_id": manifest.store_id, "scope": manifest.scope,
+            "owner_id": manifest.owner_id, "store_root": manifest.root_path,
+        }
+        return {"store": meta, "result": result}, _mergeable_items(mode, result, meta)
+
+
 def federated_query(
     store_roots: Sequence[Path | str],
     query: str,
@@ -85,51 +130,65 @@ def federated_query(
         raise PortableStoreError("联合查询至少需要一个 store_root")
 
     active_settings = settings or load_config(config_path or DEFAULT_CONFIG_PATH)
-    successes: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []
-    merged_items: list[dict[str, Any]] = []
-    for root in roots:
-        try:
-            manifest = load_store_manifest(root, settings=active_settings)
-            service = create_store_service(
-                root,
-                settings=active_settings,
-                config_path=config_path,
-            )
-            result = _query_store(
-                service,
-                query.strip(),
-                mode=mode,
-                force=force,
-                top_k=top_k,
-                graph_depth=graph_depth,
-            )
-            store_meta = {
-                "store_id": manifest.store_id,
-                "scope": manifest.scope,
-                "owner_id": manifest.owner_id,
-                "store_root": manifest.root_path,
-            }
-            successes.append({"store": store_meta, "result": result})
-            merged_items.extend(_mergeable_items(mode, result, store_meta))
-        except Exception as exc:
-            failures.append(
-                {
-                    "store_root": str(root),
-                    "error_type": type(exc).__name__,
-                    "message": str(exc),
-                }
-            )
-    merged_items.sort(
-        key=lambda item: float(item.get("federated_score", 0.0)),
-        reverse=True,
-    )
+    config = active_settings.federation
+    intent, selected = _route(roots, query, config.route_limit)
+    queued = deque(selected)
+    workers = min(len(selected), config.max_workers, config.provider_concurrency)
+    if mode != "graph":
+        workers = min(workers, config.embedding_concurrency)
+    running = {}
+    completed = {}
+    errors = {}
+
+    def failure(root: Path, exc: Exception) -> None:
+        errors[root] = {
+            "store_root": str(root), "error_type": type(exc).__name__, "message": str(exc),
+        }
+
+    try:
+        while queued or running:
+            while queued and len(running) < workers:
+                root = queued.popleft()
+                deadline = monotonic() + config.store_timeout_seconds
+                try:
+                    future = STORE_POOL.submit(
+                        _run_store, root, query.strip(), mode, active_settings,
+                        config_path, force, top_k, graph_depth, deadline,
+                    )
+                except RetrievalBusyError as exc:
+                    failure(root, exc)
+                    continue
+                running[future] = root, deadline
+            if not running:
+                break
+            nearest = min(deadline for _, deadline in running.values())
+            wait(running, timeout=max(0.0, nearest - monotonic()), return_when=FIRST_COMPLETED)
+            for future, (root, deadline) in list(running.items()):
+                if not future.done() and monotonic() < deadline:
+                    continue
+                del running[future]
+                try:
+                    if not future.done():
+                        future.cancel()
+                        raise TimeoutError("单库查询超时")
+                    completed[root] = future.result()
+                except Exception as exc:
+                    failure(root, exc)
+    finally:
+        for future in running:
+            future.cancel()
+    successes = [completed[root][0] for root in selected if root in completed]
+    failures = [errors[root] for root in selected if root in errors]
+    merged_items = _fuse_results(list(completed.values()), active_settings.query_planning.rrf_k)
     if top_k is not None:
         merged_items = merged_items[:top_k]
     return {
         "query": query.strip(),
         "mode": mode,
         "stores_requested": len(roots),
+        "routing_intent": intent,
+        "stores_skipped": [str(root) for root in roots if root not in selected],
+        "partial": bool(successes and failures),
         "stores_succeeded": len(successes),
         "stores_failed": failures,
         "stores": successes,
@@ -188,11 +247,48 @@ def _mergeable_items(
         if isinstance(value, dict):
             item = value.copy()
             item["store"] = store
-            item["federated_score"] = float(
-                item.get("score", item.get("match_score", 0.0)) or 0.0
-            )
+            item["federated_score"] = float(item.get("score", item.get("match_score", 0.0)) or 0.0)
             items.append(item)
     return items
+
+
+def _fuse_results(
+    rankings: list[tuple[dict[str, Any], list[dict[str, Any]]]], k: int,
+) -> list[dict[str, Any]]:
+    if len(rankings) == 1:
+        # 单库以本地最终排序为准，重排后的顺序不一定按原分数单调，也不能去重。
+        entry, items = rankings[0]
+        for rank, item in enumerate(items, 1):
+            item["rrf_score"] = 1.0 / (k + rank)
+            item["store_ranks"] = [{"store_id": entry["store"]["store_id"], "rank": rank}]
+        return items
+    fused = {}
+    for entry, items in sorted(rankings, key=lambda value: value[0]["store"]["store_id"]):
+        store = entry["store"]
+        seen = set()
+        for rank, item in enumerate(items, 1):
+            identifier = item.get("chunk_id", item.get("node_id", item.get("group_id")))
+            content = item.get("content") or item.get("summary")
+            # 局部 ID 可碰撞：只有稳定 ID 与正文均相同才跨库累加。
+            if identifier is not None and isinstance(content, str) and content:
+                key = (str(identifier), content, str(item.get("keyword", "")))
+            else:
+                key = (store["store_id"], rank)
+            if key in seen:
+                continue
+            seen.add(key)
+            if key not in fused:
+                fused[key] = {**item, "rrf_score": 0.0, "store_ranks": []}
+            hit = fused[key]
+            hit["rrf_score"] += 1.0 / (k + rank)
+            hit["store_ranks"].append({"store_id": store["store_id"], "rank": rank})
+    results = list(fused.values())
+    for item in results:
+        item["federated_score"] = item["rrf_score"]
+    return sorted(results, key=lambda item: (
+        -item["rrf_score"], item["store"]["store_id"], item["store_ranks"][0]["rank"],
+    ))
+
 
 from core.common import now_iso as _now_iso
 from core.common import write_json_atomic as _write_json_atomic

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
+
 import yaml
 import tempfile
 import unittest
@@ -229,7 +232,7 @@ class IncrementalIngestTests(unittest.TestCase):
             )
 
     @patch("core.ingest.graph_build.chat_with_tools", side_effect=_versioned_tool_graph)
-    def test_graph_and_rag_modes_fill_chunk_nodes_when_both_are_current(
+    def test_separate_graph_and_rag_modes_do_not_invent_missing_evidence(
         self, _mock_chat
     ) -> None:
         with tempfile.TemporaryDirectory() as temporary_dir:
@@ -251,7 +254,9 @@ class IncrementalIngestTests(unittest.TestCase):
 
             rag_result = ingestor.ingest(mode="rag")
             self.assertEqual(rag_result["rag_updated"], 1)
-            self.assertEqual(_table_count(ingestor, "rag", "chunk_nodes"), 2)
+            # Both tools returned entities but neither name appears in the file.
+            self.assertEqual(_table_count(ingestor, "rag", "chunk_nodes"), 0)
+            self.assertEqual(_table_count(ingestor, "graph", "document_nodes"), 2)
             source = _only_source(ingestor)
             self.assertEqual(source["graph_hash"], source["rag_hash"])
 
@@ -489,10 +494,14 @@ class LibraryDeleteCascadeTests(unittest.TestCase):
             (self.ingestor.paths.community_faiss_index, "community_embeddings"),
         ):
             index = faiss.read_index(str(path))
-            self.assertEqual(
-                set(map(int, faiss.vector_to_array(index.id_map))),
-                _column_values(self.ingestor, "rag", table, "vector_id"),
-            )
+            base = set(map(int, faiss.vector_to_array(index.id_map)))
+            uri = path.with_suffix(".delta-v1.sqlite").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as side:
+                live = {row[0] for row in side.execute("SELECT id FROM delta WHERE code IS NOT NULL")}
+                tombstones = {row[0] for row in side.execute("SELECT id FROM delta WHERE code IS NULL")}
+            expected = _column_values(self.ingestor, "rag", table, "vector_id")
+            self.assertTrue(tombstones.isdisjoint(expected))
+            self.assertEqual((base - tombstones) | live, expected)
 
     def test_library_api_delete_clears_both_indices_and_mapping(self) -> None:
         config = self.root / "config.yaml"
@@ -533,6 +542,9 @@ class LibraryDeleteCascadeTests(unittest.TestCase):
             self.ingestor.paths.community_faiss_index,
         ):
             self.assertEqual(faiss.read_index(str(path)).ntotal, 0)
+            uri = path.with_suffix(".delta-v1.sqlite").as_uri() + "?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True)) as side:
+                self.assertEqual(side.execute("SELECT COUNT(code) FROM delta").fetchone()[0], 0)
 
     def test_scan_cleans_missing_original_even_when_processed_markdown_remains(self) -> None:
         self.removed_original.unlink()

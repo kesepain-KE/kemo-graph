@@ -1,7 +1,11 @@
 from __future__ import annotations
 import hashlib
+import os
 import sqlite3
+import stat
 import time
+from collections.abc import Iterator
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
@@ -9,6 +13,7 @@ from core.documents.chunker.engine import chunking_signature
 from core.storage import connect_rag, connect_sources
 from core.storage import read_graph_meta, read_rag_meta
 from core.documents.errors import IngestError
+from core.documents.library import _is_link, resolve_path
 from core.common import elapsed_ms as _elapsed_ms, now_iso as _now_iso
 from core.documents.paths import _hash_relative_path, _path_key, _safe_source_path
 
@@ -35,8 +40,8 @@ def cleanup_orphaned_sources(
 ) -> tuple[list[str], list[str]]:
     """Remove derived files whose original source no longer exists."""
 
-    from core.documents.library import resolve_path
-
+    if self._factory is not None:
+        raise IngestError("Heavy 删除链路尚未迁移")
     with self._write_lock:
         connection = connect_sources(self.paths)
         try:
@@ -100,200 +105,323 @@ def cleanup_orphaned_sources(
                         removed_paths.append(relative)
         return newly_deleted_ids, removed_paths
 
-def scan_sources(self) -> ScanResult:
-    """扫描全部 Markdown，并更新 sources 的身份、哈希和状态。"""
+_SCAN_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS source_scan (
+        source_id TEXT PRIMARY KEY REFERENCES sources(source_id) ON DELETE CASCADE,
+        size_bytes INTEGER, mtime_ns INTEGER, file_id TEXT,
+        scanned_hash TEXT, graph_signature TEXT, rag_signature TEXT,
+        original_stamp TEXT, original_digest TEXT
+    ) WITHOUT ROWID
+"""
 
-    started_at = time.perf_counter()
-    newly_deleted_ids, _ = cleanup_orphaned_sources(self)
+_LOOKUP = """
+    SELECT s.source_id, s.relative_path, s.original_path, s.library_path, s.source_uri,
+           s.content_hash, s.graph_hash, s.rag_hash, s.graph_status, s.rag_status,
+           s.exists_status, m.size_bytes, m.mtime_ns, m.file_id, m.scanned_hash,
+           m.graph_signature, m.rag_signature
+    FROM sources AS s LEFT JOIN source_scan AS m ON m.source_id = s.source_id
+    WHERE s.path_hash = ?
+"""
 
-    graph_config_changed = self._graph_extraction_config_changed()
-    rag_config_changed = self._rag_chunking_config_changed()
-    markdown_files = sorted(
-        (
-            path
-            for path in self.external_dir.rglob("*")
-            if path.is_file() and path.suffix.casefold() == ".md"
-        ),
-        key=lambda path: path.as_posix().casefold(),
+
+def _walk_markdown(root: Path) -> Iterator[str]:
+    def fail(error: OSError) -> None:
+        raise error
+
+    # rglob 在部分 Python 版本中吞掉目录读取错误，不能用不完整清单判定缺失。
+    for folder, dirs, files in os.walk(root, onerror=fail):
+        base = Path(folder)
+        for name in dirs:
+            if _is_link(base / name):
+                raise IngestError(f"Markdown 目录不支持链接：{base / name}")
+        for name in files:
+            if Path(name).suffix.casefold() == ".md":
+                yield (base / name).relative_to(root).as_posix()
+
+
+def original_stamp(info: os.stat_result) -> str:
+    """记录库内副本的实际元数据，不覆盖导入时的来源时间。"""
+    return f"{info.st_size}:{info.st_mtime_ns}:{info.st_dev}:{info.st_ino}"
+
+
+def save_original_stamps(db: sqlite3.Connection, stamps: list[tuple[str, str, str]]) -> None:
+    db.execute(_SCAN_SCHEMA)
+    db.executemany(
+        """
+        INSERT INTO source_scan (original_stamp, original_digest, source_id) VALUES (?, ?, ?)
+        ON CONFLICT(source_id) DO UPDATE SET
+            original_stamp = excluded.original_stamp, original_digest = excluded.original_digest
+        """,
+        stamps,
     )
-    if len(markdown_files) > self.settings.max_documents:
-        raise IngestError(
-            f"Markdown 文档数 {len(markdown_files)} 超过配置上限 "
-            f"{self.settings.max_documents}"
-        )
 
-    mappings_by_markdown = {
-        _path_key(item.markdown_path): item for item in self.file_map.list()
-    }
-    current_files: dict[str, tuple[Path, str, str, str]] = {}
-    for path in markdown_files:
-        relative_path = path.relative_to(self.external_dir).as_posix()
-        path_hash = _hash_relative_path(relative_path)
-        if path_hash in current_files:
-            raise IngestError(f"规范化路径发生冲突：{relative_path}")
-        content_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-        mapping = mappings_by_markdown.get(_path_key(relative_path))
-        original_path = mapping.original_path if mapping else str(path.resolve())
-        current_files[path_hash] = (
-            path,
-            relative_path,
-            content_hash,
-            original_path,
-        )
 
-    new_ids: list[str] = []
-    changed_ids: list[str] = []
-    unchanged_ids: list[str] = []
-    now = _now_iso()
-    connection = connect_sources(self.paths)
+def _snapshot(path: Path) -> tuple[int, int, str]:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise IngestError(f"Markdown 不是普通文件：{path}")
+    return info.st_size, info.st_mtime_ns, f"{info.st_dev}:{info.st_ino}"
+
+
+def _digest(path: Path, snapshot: tuple[int, int, str], block_size: int) -> str:
+    digest = hashlib.sha256()
+    remaining = snapshot[0]
+    with path.open("rb") as stream:
+        while remaining:
+            block = stream.read(min(block_size, remaining))
+            if not block:
+                raise IngestError(f"扫描期间文件被截短：{path}")
+            remaining -= len(block)
+            digest.update(block)
+    if _snapshot(path) != snapshot:
+        raise IngestError(f"扫描期间文件发生变化：{path}")
+    return digest.hexdigest()
+
+
+def _missing_original(owner, row, mapping: str | None) -> bool:
+    if row is not None and row["source_uri"] is not None:
+        return False
+    if row is not None and row["library_path"] is not None and mapping in (None, row["original_path"]):
+        original = resolve_path(owner, row["library_path"], must_exist=False)
+    elif mapping is not None:
+        original = mapping
+    elif row is not None and row["original_path"].startswith("upload://"):
+        return True
+    else:
+        return False
+    if isinstance(original, str) and "://" in original:
+        return original.startswith("upload://")
     try:
-        connection.execute("BEGIN IMMEDIATE")
-        existing_rows = connection.execute("SELECT * FROM sources").fetchall()
-        existing_by_hash = {row["path_hash"]: row for row in existing_rows}
+        return not stat.S_ISREG(Path(original).stat().st_mode)
+    except FileNotFoundError:
+        return True
 
-        for path_hash, (
-            _,
-            relative_path,
-            content_hash,
-            original_path,
-        ) in current_files.items():
-            existing = existing_by_hash.get(path_hash)
-            if existing is None:
-                source_id = str(uuid4())
-                connection.execute(
-                    """
-                        INSERT INTO sources (
-                            source_id, original_path, relative_path, path_hash,
-                            content_hash, graph_status, rag_status,
-                            exists_status, created_at, updated_at, library_path
-                        ) VALUES (?, ?, ?, ?, ?, 'pending', 'pending', 'active', ?, ?, ?)
-                        """,
-                    (
-                        source_id,
-                        original_path,
-                        relative_path,
-                        path_hash,
-                        content_hash,
-                        now,
-                        now,
-                        _library_path(self, original_path),
-                    ),
-                )
-                new_ids.append(source_id)
+
+class _Scan:
+    def __init__(self, owner, db: sqlite3.Connection, requested: set[str] | None, verify: bool):
+        self.owner = owner
+        self.db = db
+        self.requested = requested
+        self.verify = verify
+        self.settings = owner.settings
+        self.now = _now_iso()
+        self.result = ScanResult([], [], [], [], [])
+        self.hashed_bytes = 0
+        self.orphans: dict[str, str | None] = {}
+        self.missing_local: list[str] = []
+        self.graph_signature = self.settings.graph_extraction_signature()
+        self.rag_signature = chunking_signature(self.settings)
+        self.graph_changed = read_graph_meta(owner.paths).get("extraction_signature") != self.graph_signature
+        self.rag_changed = read_rag_meta(owner.paths, self.settings).get("chunking_signature") != self.rag_signature
+        if self.rag_changed:
+            with closing(connect_rag(owner.paths)) as rag:
+                self.rag_changed = rag.execute("SELECT 1 FROM embeddings LIMIT 1").fetchone() is not None
+
+    def check_capacity(self, count: int) -> None:
+        limit = self.settings.max_documents
+        if count > limit:
+            raise IngestError(f"Markdown 文档数 {count} 超过配置上限 max_documents={limit}")
+        if count >= limit * self.settings.scan_warn_ratio:
+            self.owner._log_event("scan_capacity", f"documents={count}, max_documents={limit}", level="WARNING")
+
+    def run(self) -> ScanResult:
+        self.db.execute("BEGIN IMMEDIATE")
+        self.db.execute(_SCAN_SCHEMA)
+        paths = self.requested
+        if paths is None:
+            paths = set()
+            for name in _walk_markdown(self.owner.external_dir):
+                paths.add(name)
+                if len(paths) > self.settings.max_documents:
+                    self.check_capacity(len(paths))
+            self.check_capacity(len(paths))
+
+        keys = None if self.requested is None else {_path_key(name) for name in paths}
+        mappings = {
+            _path_key(item.markdown_path): item.original_path
+            for item in self.owner.file_map.list()
+            if keys is None or _path_key(item.markdown_path) in keys
+        }
+        seen: set[str] = set()
+        added = False
+        for relative in sorted(paths, key=str.casefold):
+            path_hash = _hash_relative_path(relative)
+            if path_hash in seen:
+                raise IngestError(f"规范化路径发生冲突：{relative}")
+            seen.add(path_hash)
+            row = self.db.execute(_LOOKUP, (path_hash,)).fetchone()
+            if row and self.requested is not None and _path_key(row["relative_path"]) != _path_key(relative):
+                raise IngestError(f"规范化路径发生冲突：{relative}")
+            mapping = mappings.get(_path_key(relative))
+            path = self.owner.external_dir / relative
+            if self.requested is not None:
+                _safe_source_path(self.owner.external_dir, relative)
+            try:
+                snapshot = _snapshot(path)
+            except FileNotFoundError:
+                if self.requested is None:
+                    raise  # 枚举后文件消失，本轮快照不完整。
+                if row:
+                    self.missing(row)
                 continue
+            if _missing_original(self.owner, row, mapping):
+                self.orphans[relative] = row["source_id"] if row else None
+                if row:
+                    self.missing(row)
+                continue
+            original = mapping or str(path)
+            if row and mapping is None and (row["library_path"] or row["source_uri"]):
+                original = row["original_path"]
+            self.visit(row, path_hash, relative, path, original, snapshot)
+            added |= row is None or row["exists_status"] != "active"
 
-            source_id = existing["source_id"]
-            restored = existing["exists_status"] != "active"
-            changed = existing["content_hash"] != content_hash
-            if restored or changed:
-                graph_status = (
-                    "pending"
-                    if restored
-                    or content_hash != existing["graph_hash"]
-                    or graph_config_changed
-                    else "ready"
-                )
-                rag_status = (
-                    "pending"
-                    if restored
-                    or content_hash != existing["rag_hash"]
-                    or rag_config_changed
-                    else "ready"
-                )
-                connection.execute(
-                    """
-                        UPDATE sources
-                        SET original_path = ?, relative_path = ?, content_hash = ?,
-                            graph_status = ?, rag_status = ?,
-                            exists_status = 'active', updated_at = ?, library_path = ?
-                        WHERE source_id = ?
-                        """,
-                    (
-                        original_path,
-                        relative_path,
-                        content_hash,
-                        graph_status,
-                        rag_status,
-                        now,
-                        _library_path(self, original_path),
-                        source_id,
-                    ),
-                )
-                changed_ids.append(source_id)
+        if self.requested is None:
+            rows = self.db.execute("""
+                SELECT source_id, path_hash, relative_path, exists_status,
+                       original_path, library_path, source_uri FROM sources
+            """)
+            for row in rows:
+                if row["path_hash"] not in seen:
+                    relative = row["relative_path"]
+                    mapping = mappings.get(_path_key(relative))
+                    if _missing_original(self.owner, row, mapping) and (mapping or row["exists_status"] == "active"):
+                        self.orphans[relative] = row["source_id"]
+                    self.missing(row)
+            for relative, original in mappings.items():
+                if _hash_relative_path(relative) not in seen and _missing_original(self.owner, None, original):
+                    self.orphans.setdefault(Path(relative).as_posix(), None)
+        self.db.executemany(
+            "UPDATE sources SET exists_status = 'deleted', updated_at = ? WHERE source_id = ?",
+            ((self.now, source_id) for source_id in self.result.newly_deleted_source_ids),
+        )
+        if self.requested is not None and added:
+            count = self.db.execute("SELECT COUNT(*) FROM sources WHERE exists_status = 'active'").fetchone()[0]
+            self.check_capacity(count)
+        return self.result
+
+    def missing(self, row: sqlite3.Row) -> None:
+        source_id = row["source_id"]
+        self.result.deleted_source_ids.append(source_id)
+        if row["exists_status"] != "deleted":
+            self.result.newly_deleted_source_ids.append(source_id)
+            if (row["relative_path"] not in self.orphans and row["source_uri"] is None
+                    and _path_key(row["original_path"]) == _path_key(self.owner.external_dir / row["relative_path"])):
+                self.missing_local.append(source_id)
+
+    def visit(self, row, path_hash, relative, path, original, snapshot) -> None:
+        cached = row is not None and snapshot == (row["size_bytes"], row["mtime_ns"], row["file_id"])
+        if (cached and not self.verify and row["exists_status"] == "active"
+                and row["content_hash"] and row["content_hash"] == row["scanned_hash"]):
+            digest = row["content_hash"]
+        else:
+            self.hashed_bytes += snapshot[0]
+            budget = self.settings.scan_max_hash_bytes
+            if budget is not None and self.hashed_bytes > budget:
+                raise IngestError(f"扫描哈希字节数 {self.hashed_bytes} 超过预算 scan_max_hash_bytes={budget}")
+            digest = _digest(path, snapshot, self.settings.scan_hash_block_bytes)
+
+        if row is None:
+            source_id = str(uuid4())
+            self.db.execute("""
+                INSERT INTO sources (
+                    source_id, original_path, relative_path, path_hash, content_hash,
+                    graph_status, rag_status, exists_status, created_at, updated_at, library_path
+                ) VALUES (?, ?, ?, ?, ?, 'pending', 'pending', 'active', ?, ?, ?)
+            """, (source_id, original, relative, path_hash, digest, self.now, self.now,
+                  _library_path(self.owner, original)))
+            self.result.new_source_ids.append(source_id)
+        else:
+            source_id = row["source_id"]
+            restored = row["exists_status"] != "active"
+            changed = restored or row["content_hash"] != digest
+            # 局部重建可能先更新全局指纹，其他文件仍须按上次扫描的指纹失效。
+            graph = row["graph_hash"] is not None and (
+                (self.graph_changed and row["graph_status"] == "ready")
+                or row["graph_signature"] not in (None, self.graph_signature)
+            )
+            rag = self.rag_changed or (
+                row["rag_hash"] is not None and row["rag_signature"] not in (None, self.rag_signature)
+            )
+            if changed or graph or rag:
+                self.result.changed_source_ids.append(source_id)
             else:
-                if (
-                    (graph_config_changed or rag_config_changed)
-                    and existing["exists_status"] == "active"
-                ):
-                    connection.execute(
-                        """
-                        UPDATE sources
-                        SET graph_status = CASE WHEN ? THEN 'pending' ELSE graph_status END,
-                            rag_status = CASE WHEN ? THEN 'pending' ELSE rag_status END,
-                            updated_at = ?
-                        WHERE source_id = ?
-                        """,
-                        (int(graph_config_changed), int(rag_config_changed), now, source_id),
-                    )
-                    changed_ids.append(source_id)
-                    continue
-                if (
-                    existing["original_path"] != original_path
-                    or existing["relative_path"] != relative_path
-                ):
-                    connection.execute(
-                        """
-                            UPDATE sources
-                            SET original_path = ?, relative_path = ?, updated_at = ?, library_path = ?
-                            WHERE source_id = ?
-                            """,
-                        (original_path, relative_path, now, _library_path(self, original_path), source_id),
-                    )
-                unchanged_ids.append(source_id)
+                self.result.unchanged_source_ids.append(source_id)
+            if changed or graph or rag or row["original_path"] != original or row["relative_path"] != relative:
+                graph_status, rag_status = row["graph_status"], row["rag_status"]
+                if changed:
+                    graph_status = "pending" if restored or digest != row["graph_hash"] else "ready"
+                    rag_status = "pending" if restored or digest != row["rag_hash"] else "ready"
+                self.db.execute("""
+                    UPDATE sources SET original_path = ?, relative_path = ?, content_hash = ?,
+                        graph_status = ?, rag_status = ?, exists_status = 'active',
+                        updated_at = ?, library_path = ? WHERE source_id = ?
+                """, (original, relative, digest, "pending" if graph else graph_status,
+                      "pending" if rag else rag_status, self.now, _library_path(self.owner, original), source_id))
+            if (cached and row["scanned_hash"] == digest and row["graph_signature"] == self.graph_signature
+                    and row["rag_signature"] == self.rag_signature):
+                return
+        self.db.execute("""
+            INSERT INTO source_scan (
+                source_id, size_bytes, mtime_ns, file_id, scanned_hash, graph_signature, rag_signature
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_id) DO UPDATE SET
+                size_bytes = excluded.size_bytes, mtime_ns = excluded.mtime_ns,
+                file_id = excluded.file_id, scanned_hash = excluded.scanned_hash,
+                graph_signature = excluded.graph_signature, rag_signature = excluded.rag_signature
+        """, (source_id, *snapshot, digest, self.graph_signature, self.rag_signature))
 
-        current_path_hashes = set(current_files)
-        for row in existing_rows:
-            if row["path_hash"] in current_path_hashes:
-                continue
-            if row["exists_status"] != "deleted":
-                connection.execute(
-                    """
-                        UPDATE sources
-                        SET exists_status = 'deleted', updated_at = ?
-                        WHERE source_id = ?
-                        """,
-                    (now, row["source_id"]),
-                )
-                newly_deleted_ids.append(row["source_id"])
-        connection.commit()
 
-        deleted_rows = connection.execute(
-            "SELECT source_id FROM sources WHERE exists_status = 'deleted'"
-        ).fetchall()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-
-    result = ScanResult(
-        new_source_ids=new_ids,
-        changed_source_ids=changed_ids,
-        unchanged_source_ids=unchanged_ids,
-        deleted_source_ids=[row["source_id"] for row in deleted_rows],
-        newly_deleted_source_ids=newly_deleted_ids,
-    )
+def _scan(self, requested: set[str] | None, verify: bool) -> ScanResult:
+    if self._factory is not None:
+        from .scan_repository import scan_repository
+        started_at = time.perf_counter()
+        with self._write_lock:
+            result, hashed_bytes = scan_repository(self, requested, verify)
+        self._log_event(
+            "scan",
+            f"new={len(result.new_source_ids)}, changed={len(result.changed_source_ids)}, "
+            f"unchanged={len(result.unchanged_source_ids)}, deleted={len(result.deleted_source_ids)}, "
+            f"hashed_bytes={hashed_bytes}",
+            _elapsed_ms(started_at),
+        )
+        return result
+    started_at = time.perf_counter()
+    with self._write_lock:
+        with closing(connect_sources(self.paths)) as db, db:
+            job = _Scan(self, db, requested, verify)
+            result = job.run()
+        # 文件和其他库不属于 sources 事务；校验或提交失败时不能提前清理。
+        for source_id in job.missing_local:
+            self._delete_source_data(source_id)
+        for relative, source_id in job.orphans.items():
+            self._delete_source_file(relative)
+            if source_id:
+                self._delete_source_data(source_id)
+            else:
+                self.file_map.delete_by_markdown(relative)
     self._log_event(
         "scan",
-        (
-            f"new={len(new_ids)}, changed={len(changed_ids)}, "
-            f"unchanged={len(unchanged_ids)}, deleted={len(result.deleted_source_ids)}"
-        ),
+        f"new={len(result.new_source_ids)}, changed={len(result.changed_source_ids)}, "
+        f"unchanged={len(result.unchanged_source_ids)}, deleted={len(result.deleted_source_ids)}, "
+        f"hashed_bytes={job.hashed_bytes}",
         _elapsed_ms(started_at),
     )
     return result
 
+
+def scan_sources(self, *, verify_content: bool = False) -> ScanResult:
+    """全库扫描；后台对账时忽略元数据缓存，重新计算所有内容哈希。"""
+    return _scan(self, None, verify_content)
+
+
+def scan_paths(self, requested: set[str]) -> ScanResult:
+    """显式路径是变更信号，即使时间戳被恢复也核验这些文件。"""
+    return _scan(self, requested, True)
+
+
 def _library_path(self, original_path: str) -> str | None:
+    if "://" in original_path or Path(original_path).is_relative_to(self.external_dir):
+        return None
     try:
         return Path(original_path).resolve().relative_to(
             (self.external_dir.parent / "originals").resolve()
@@ -301,49 +429,6 @@ def _library_path(self, original_path: str) -> str | None:
     except ValueError:
         # External synchronization has a source URI, not a local original file.
         return None
-
-def _rag_chunking_config_changed(self) -> bool:
-    meta = read_rag_meta(self.paths, self.settings)
-    current_signature = chunking_signature(self.settings)
-    connection = connect_rag(self.paths)
-    try:
-        vector_count = int(
-            connection.execute("SELECT COUNT(*) FROM embeddings").fetchone()[0]
-        )
-    finally:
-        connection.close()
-    return bool(vector_count and meta.get("chunking_signature") != current_signature)
-
-def _graph_extraction_config_changed(self) -> bool:
-    """检测图谱抽取档位/Prompt profile 是否改变。"""
-
-    meta = read_graph_meta(self.paths)
-    current_signature = self.settings.graph_extraction_signature()
-    connection = connect_sources(self.paths)
-    try:
-        built_count = int(
-            connection.execute(
-                """
-                SELECT COUNT(*) FROM sources
-                WHERE exists_status = 'active'
-                  AND graph_status = 'ready'
-                  AND graph_hash IS NOT NULL
-                """
-            ).fetchone()[0]
-        )
-    finally:
-        connection.close()
-
-    stored_signature = meta.get("extraction_signature")
-    if not stored_signature:
-        # 旧版本没有指纹。将已有 Graph 标记为待重建，让新的稀疏 Prompt
-        # 真正作用到历史文档。指纹要等图谱成功写入后由
-        # ``Ingestor._refresh_graph_meta`` 更新；扫描本身可能因路径冲突、
-        # 文档上限或数据库错误失败，不能在这里提前宣称旧图谱已经重建。
-        if built_count:
-            return True
-        return False
-    return bool(built_count and stored_signature != current_signature)
 
 def _source_record_from_row(row: sqlite3.Row) -> _SourceRecord:
     return _SourceRecord(

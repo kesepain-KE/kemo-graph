@@ -47,6 +47,8 @@ def load_baseline(name: str):
 
 
 def fixture(count: int):
+    from core.storage.node_terms import migrate_terms
+
     rng = random.Random(42)
     connection = sqlite3.connect(":memory:")
     connection.row_factory = sqlite3.Row
@@ -54,6 +56,7 @@ def fixture(count: int):
         "CREATE TABLE nodes(node_id TEXT PRIMARY KEY,keyword TEXT,summary TEXT,aliases TEXT,tags TEXT,weight REAL,ref_count INTEGER);"
         "CREATE TABLE edges(source_node_id TEXT,relation TEXT,target_node_id TEXT);"
     )
+    migrate_terms(connection)
     rows = []
     for index in range(count):
         name = "".join(rng.choices("abcdefghijklmnopqrstuvwxyz", k=14))

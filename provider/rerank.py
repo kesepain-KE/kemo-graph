@@ -35,6 +35,7 @@ def rerank(
     settings: AppConfig | None = None,
     cache_path: Path | str | None = None,
     document_ids: list[str] | None = None,
+    use_file_cache: bool = True,
 ) -> list[tuple[int, float]]:
     """按相关度降序返回 ``(doc_index, score)``，并缓存结果。"""
 
@@ -45,18 +46,19 @@ def rerank(
     active_settings = settings or load_config()
     effective_top_n = min(top_n or active_settings.rerank_top_n, len(documents))
     resolved_document_ids = document_ids or [str(index) for index in range(len(documents))]
-    resolved_cache_path = Path(cache_path) if cache_path else get_database_paths(
-        active_settings.resolve_data_dir()
-    ).rerank_cache
-    cache_key = _cache_key(query, effective_top_n)
+    if use_file_cache:
+        resolved_cache_path = Path(cache_path) if cache_path else get_database_paths(
+            active_settings.resolve_data_dir()
+        ).rerank_cache
+        cache_key = _cache_key(query, effective_top_n)
 
-    cached = _get_cached_results(
-        resolved_cache_path,
-        cache_key,
-        document_ids=resolved_document_ids,
-    )
-    if cached is not None:
-        return cached[:effective_top_n]
+        cached = _get_cached_results(
+            resolved_cache_path,
+            cache_key,
+            document_ids=resolved_document_ids,
+        )
+        if cached is not None:
+            return cached[:effective_top_n]
 
     api_key = get_api_key(active_settings.kemo)
     headers = kemo_headers(api_key)
@@ -88,12 +90,13 @@ def rerank(
         provider="kemo",
         document_ids=resolved_document_ids,
     )[:effective_top_n]
-    _put_cached_results(
-        resolved_cache_path,
-        cache_key,
-        results,
-        document_ids=resolved_document_ids,
-    )
+    if use_file_cache:
+        _put_cached_results(
+            resolved_cache_path,
+            cache_key,
+            results,
+            document_ids=resolved_document_ids,
+        )
     return results
 
 

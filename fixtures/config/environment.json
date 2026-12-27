@@ -1,0 +1,11 @@
+{
+  "_note": "Isolated Heavy service image digests recorded by the reference Heavy environment setup. Live server versions are additionally queried and stored in each run's raw/environment.json.",
+  "postgres_image": "postgres:18.7-bookworm",
+  "postgres_digest": "postgres@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0",
+  "qdrant_image": "qdrant/qdrant:v1.21.0",
+  "qdrant_digest": "qdrant/qdrant@sha256:2cbc4543e574deb7df55e41eea0acfe577765ed5c3eebd850e9b6000466aeb23",
+  "digest_source": "E:/code/cache-worktrees/kemo-graph-3-heavy-20261225/.agent/heavy-env.json (read-only reference; not modified)",
+  "postgres_dsn": "postgresql://kemo_test@127.0.0.1:55433/kemo_graph_test",
+  "qdrant_url": "http://172.31.242.173:56335",
+  "proxy_note": "Local clients bypass the system proxy; only isolated test schema/collection are used."
+}

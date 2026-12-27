@@ -40,5 +40,32 @@ describe("readable graph paths", () => {
   it("includes direct and chained paths around the selected anchor", () => {
     const paths = buildReadableRelationPaths("b", edges, nodes);
     expect(paths.map((path) => path.text)).toContain("A →[依赖]→ B →[产生]→ C");
+    expect(buildReadableRelationPaths("a", edges, nodes).map((p) => p.text)).toContain("A →[依赖]→ B →[产生]→ C");
+    expect(buildReadableRelationPaths("c", edges, nodes).map((p) => p.text)).toContain("A →[依赖]→ B →[产生]→ C");
+  });
+
+  it("stays fast for a low-degree anchor even when an unrelated super-hub exists", () => {
+    const bigEdges: GraphEdge[] = [...edges];
+    for (let i = 0; i < 2000; i += 1) {
+      bigEdges.push({
+        edge_id: `hub-in-${i}`,
+        source_node_id: `in-${i}`,
+        relation: "流入",
+        target_node_id: "hub",
+        weight: 0.5,
+      });
+      bigEdges.push({
+        edge_id: `hub-out-${i}`,
+        source_node_id: "hub",
+        relation: "流出",
+        target_node_id: `out-${i}`,
+        weight: 0.5,
+      });
+    }
+    const started = performance.now();
+    const paths = buildReadableRelationPaths("a", bigEdges, nodes, 24);
+    const elapsed = performance.now() - started;
+    expect(paths.map((path) => path.text)).toContain("A →[依赖]→ B →[产生]→ C");
+    expect(elapsed).toBeLessThan(100);
   });
 });

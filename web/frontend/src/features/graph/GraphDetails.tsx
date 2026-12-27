@@ -6,6 +6,7 @@ import { api } from "../../api/api";
 import { ErrorNotice, LoadingState } from "../../components/Feedback";
 import { MarkdownPreview } from "../../components/MarkdownPreview";
 import type { GraphNodeDetails, GraphVisualizationNode } from "../../types/api";
+import { sanitizePortableSourceLabel } from "./data/GraphDataLoader";
 import type { ReadableRelationPath } from "./relationPaths";
 
 type GraphDetailsProps = {
@@ -135,7 +136,12 @@ function NodeDetails({ selected, paths, directRelationCount, isCore, sourceLabel
     <section className="graph-node-sources">
       <header><h3><FileText size={14} />来源文件</h3><span>{sources.length} 个文档</span></header>
       <div className="graph-node-sources__list">{sources.map((source) => {
-        const label = (portable && source.relative_path) || source.source_path || sourceLabels.get(source.source_id) || source.original_path || source.source_id;
+        const label = portable
+          ? sanitizePortableSourceLabel(
+            source.relative_path || source.source_path || sourceLabels.get(source.source_id),
+            source.source_id,
+          )
+          : (source.source_path || sourceLabels.get(source.source_id) || source.original_path || source.relative_path || source.source_id);
         const content = <><FileText size={13} /><span>{label}</span></>;
         return <div key={source.source_id} className={`graph-node-source ${activeSource?.source_id === source.source_id ? "is-active" : ""}`}>
           {portable ? source.relative_path && source.exists_status === "active" ?

@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import PurePosixPath
 
 from core.documents.errors import DocumentNotFoundError
-from core.storage import DatabasePaths, connect_rag, connect_sources
+from core.storage import DatabasePaths, connect_sources
+from core.storage.chunk_search import EvidenceFilter, open_chunk_search
 
 
 def relative_name(value: str) -> str:
@@ -51,55 +52,17 @@ def processed_tree(paths: DatabasePaths, directory: str, search: str) -> dict:
     return dict(root="", directory=directory, tree=tree, entries=matches if term else children[directory])
 
 
-def _source_time(row):
-    for field in ("source_updated_at", "origin_modified_at"):
-        value = row[field]
-        if not isinstance(value, str):
-            continue
-        try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            if parsed.tzinfo is not None:
-                return field, parsed.astimezone(timezone.utc)
-        except (ValueError, OverflowError):
-            continue
-    return "unknown", None
-
-
 def evidence(paths: DatabasePaths, *, query: str, since: datetime | None,
              until: datetime | None, include_unknown: bool, limit: int) -> dict:
-    items = []
-    if not paths.sources_db.is_file():
+    if not query.strip() or not paths.sources_db.is_file() or not paths.rag_db.is_file():
         return {"items": [], "has_more": False}
-    with closing(connect_sources(paths)) as sources, closing(connect_rag(paths)) as rag:
-        sources.execute("BEGIN")
-        records = sources.execute(
-            "SELECT source_id, relative_path, source_updated_at, origin_modified_at "
-            "FROM sources WHERE exists_status='active' AND rag_status='ready' "
-            "AND rag_hash IS NOT NULL AND rag_hash<>'' AND rag_hash=content_hash"
-        )
-        eligible = {}
-        for row in records:
-            basis, timestamp = _source_time(row)
-            if timestamp is None:
-                if not include_unknown:
-                    continue
-            elif (since and timestamp < since) or (until and timestamp >= until):
-                continue
-            eligible[row["source_id"]] = (row["relative_path"], basis, timestamp)
-        if not eligible:
-            return {"items": [], "has_more": False}
-        hits = rag.execute(
-            "SELECT source_id, chunk_id, content FROM chunks WHERE instr(lower(content),lower(?))>0 "
-            "ORDER BY source_id, chunk_index, chunk_id", (query,),
-        )
-        for hit in hits:
-            source = eligible.pop(hit["source_id"], None)
-            if source is None:
-                continue
-            if len(items) == limit:
-                return {"items": items, "has_more": True}
-            path, basis, timestamp = source
-            items.append(dict(source_id=hit["source_id"], relative_path=relative_name(path),
-                              chunk_id=hit["chunk_id"], text=hit["content"], time_basis=basis,
-                              source_time=timestamp.isoformat() if timestamp else None))
-    return {"items": items, "has_more": False}
+    filters = EvidenceFilter(since, until, include_unknown)
+    with open_chunk_search(paths, evidence=filters) as search:
+        hits = search.search(query, limit=limit + 1)
+    items = [
+        dict(source_id=hit.source_id, relative_path=relative_name(hit.relative_path),
+             chunk_id=hit.chunk_id, text=hit.content, time_basis=hit.time_basis,
+             source_time=hit.source_time.isoformat() if hit.source_time else None)
+        for hit in hits[:limit]
+    ]
+    return {"items": items, "has_more": len(hits) > limit}

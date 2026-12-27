@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 from collections.abc import Sequence
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from core.documents import DocumentImportError, DocumentImportPathError, Documen
 from core.documents.errors import DocumentImportConflictError
 from core.service import KnowledgeBaseNotInitializedError, KnowledgeBaseProcessingError
 from core.service import KnowledgeBaseService
+from core.service.errors import KnowledgeBaseClosedError, map_storage_error
 from core.rag import RAGQueryError
 from core.maintenance import RebuildError
 from core.maintenance import JobNotFoundError
@@ -358,21 +360,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise PortableStoreAccessError(
                     "使用 --store-root 时，import 文档路径必须是绝对路径"
                 )
-            service = (
-                create_store_service(
-                    args.store_root,
-                    settings=settings,
-                    config_path=config_path,
+            with ExitStack() as stack:
+                service = (
+                    create_store_service(
+                        args.store_root,
+                        settings=settings,
+                        config_path=config_path,
+                    )
+                    if args.store_root
+                    else KnowledgeBaseService(
+                        settings=settings,
+                        data_dir=args.data_dir,
+                        external_dir=args.external_dir,
+                        config_path=config_path,
+                    )
                 )
-                if args.store_root
-                else KnowledgeBaseService(
-                    settings=settings,
-                    data_dir=args.data_dir,
-                    external_dir=args.external_dir,
-                    config_path=config_path,
-                )
-            )
-            data = _dispatch(args, service)
+                close = getattr(service, "close", None)
+                if callable(close):
+                    stack.callback(close)
+                data = _dispatch(args, service)
         _print_json({"ok": True, "data": data, "error": None})
         return 0
     except Exception as exc:
@@ -561,6 +567,12 @@ def _map_error(exc: Exception) -> tuple[str, str, int]:
         return "STORE_NOT_INITIALIZED", str(exc), 2
     if isinstance(exc, PortableStoreError):
         return "STORE_INVALID", str(exc), 2
+    mapped = map_storage_error(exc)
+    if mapped is not None:
+        code, message = mapped
+        return code, message, 2 if code == "NOT_FOUND" else 3
+    if isinstance(exc, KnowledgeBaseClosedError):
+        return "NOT_INITIALIZED", str(exc), 2
     if isinstance(exc, KnowledgeBaseNotInitializedError):
         return "NOT_INITIALIZED", str(exc), 2
     if isinstance(exc, KnowledgeBaseProcessingError):

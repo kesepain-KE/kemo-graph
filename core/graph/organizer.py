@@ -333,6 +333,23 @@ class GraphOrganizer:
                     keyword=plan["keyword"],
                     summary=plan["summary"],
                 )
+                # Move the winning row intact. Prefer positioned evidence and
+                # then confidence on a weight tie; exact ties stay with keep.
+                connection.execute("""
+                    UPDATE OR REPLACE ragdb.chunk_nodes AS old SET node_id=?
+                    WHERE old.node_id=? AND NOT EXISTS (
+                        SELECT 1 FROM ragdb.chunk_nodes AS kept
+                        WHERE kept.node_id=? AND kept.chunk_id=old.chunk_id
+                          AND (kept.weight,
+                               kept.char_start IS NOT NULL AND kept.char_end IS NOT NULL
+                                   AND kept.evidence_text IS NOT NULL,
+                               COALESCE(kept.confidence, -1))
+                           >= (old.weight,
+                               old.char_start IS NOT NULL AND old.char_end IS NOT NULL
+                                   AND old.evidence_text IS NOT NULL,
+                               COALESCE(old.confidence, -1))
+                    )
+                """, (plan["keep_node_id"], plan["merge_node_id"], plan["keep_node_id"]))
                 merged_nodes += 1
 
             cleanup = _cleanup_projection(connection)
@@ -340,7 +357,7 @@ class GraphOrganizer:
             if topology_changed:
                 connection.execute("DELETE FROM group_nodes")
                 connection.execute("DELETE FROM groups")
-                chunk_links = _rebuild_chunk_nodes(connection)
+                chunk_links = _prune_chunk_nodes(connection)
             else:
                 chunk_links = int(
                     connection.execute("SELECT COUNT(*) FROM ragdb.chunk_nodes").fetchone()[0]
@@ -673,22 +690,18 @@ def _cleanup_projection(connection: sqlite3.Connection) -> dict[str, int]:
         "weights_recalculated": weights_recalculated,
     }
 
-def _rebuild_chunk_nodes(connection: sqlite3.Connection) -> int:
-    connection.execute("DELETE FROM ragdb.chunk_nodes")
-    connection.execute(
-        """
-        INSERT OR IGNORE INTO ragdb.chunk_nodes (chunk_id, node_id)
-        SELECT chunks.chunk_id, node_sources.node_id
-        FROM ragdb.chunks AS chunks
-        JOIN node_sources ON node_sources.source_id = chunks.source_id
-        JOIN sourcesdb.sources AS sources ON sources.source_id = chunks.source_id
-        WHERE sources.exists_status = 'active'
-          AND sources.graph_status = 'ready'
-          AND sources.rag_status = 'ready'
-          AND sources.graph_hash = sources.rag_hash
-          AND node_sources.content_hash = sources.graph_hash
-        """
-    )
+def _prune_chunk_nodes(connection: sqlite3.Connection) -> int:
+    connection.execute("""
+        DELETE FROM ragdb.chunk_nodes AS link WHERE NOT EXISTS (
+            SELECT 1 FROM ragdb.chunks c
+            JOIN sourcesdb.sources s ON s.source_id=c.source_id
+            JOIN node_sources ns ON ns.source_id=c.source_id AND ns.node_id=link.node_id
+            WHERE c.chunk_id=link.chunk_id AND s.exists_status='active'
+              AND s.graph_status='ready' AND s.rag_status='ready'
+              AND s.graph_hash=s.rag_hash AND ns.content_hash=s.graph_hash
+              AND (c.content_hash IS NULL OR c.content_hash=s.graph_hash)
+        )
+    """)
     return int(connection.execute("SELECT COUNT(*) FROM ragdb.chunk_nodes").fetchone()[0])
 
 def _unique_texts(values: Iterable[str]) -> list[str]:

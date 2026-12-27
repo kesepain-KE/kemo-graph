@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { DEFAULT_FORCE_SETTINGS } from "../engine/layoutTypes";
-import { makeLayoutCacheKey } from "./GraphPositionCache";
+import { makeLayoutCacheKey, makeTopologySignature } from "./GraphPositionCache";
 
 describe("graph position cache key", () => {
   it("is stable for the same snapshot and force settings", () => {
@@ -59,5 +59,14 @@ describe("graph position cache key", () => {
       DEFAULT_FORCE_SETTINGS,
       1.25,
     )).not.toBe(base);
+  });
+
+  it("incorporates filtered edge topology into cache keys via makeTopologySignature", () => {
+    const nodes = [{ node_id: "a", ref_count: 2 }, { node_id: "b", ref_count: 1 }];
+    const sig1 = makeTopologySignature(nodes, [{ edge_id: "e1", weight: 0.8 }]);
+    const sig2 = makeTopologySignature(nodes, [{ edge_id: "e2", weight: 0.8 }]);
+    expect(sig1).not.toBe(sig2);
+    expect(makeLayoutCacheKey("rev", "global", null, 0, DEFAULT_FORCE_SETTINGS, 1, sig1))
+      .not.toBe(makeLayoutCacheKey("rev", "global", null, 0, DEFAULT_FORCE_SETTINGS, 1, sig2));
   });
 });

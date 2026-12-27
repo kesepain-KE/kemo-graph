@@ -18,6 +18,7 @@ import type { GraphVisualizationNode } from "../../types/api";
 import type { GraphCatalog } from "./data/GraphDataLoader";
 import { type GraphPreferences } from "./graphPreferences";
 import type { LayoutRuntimeStatus } from "./engine/layoutTypes";
+import { maxNodeRefCount } from "./lod/graphLod";
 
 type GraphControlPanelProps = {
   preferences: GraphPreferences;
@@ -27,6 +28,9 @@ type GraphControlPanelProps = {
   activeRelationTypes: string[];
   highlightedNodes: GraphVisualizationNode[];
   sourceLabels: Map<string, string>;
+  onEnsureSourceLabels?: () => void;
+  sourceLabelsLoading?: boolean;
+  sourceLabelsHasMore?: boolean;
   rendererBackend: string;
   layoutStatus: LayoutRuntimeStatus | null;
   fps: number;
@@ -47,6 +51,9 @@ export function GraphControlPanel({
   activeRelationTypes,
   highlightedNodes,
   sourceLabels,
+  onEnsureSourceLabels,
+  sourceLabelsLoading = false,
+  sourceLabelsHasMore = false,
   rendererBackend,
   layoutStatus,
   fps,
@@ -163,6 +170,9 @@ export function GraphControlPanel({
           description="范围、节点、来源与关系门槛"
           defaultOpen={false}
           resetKey={fullscreen}
+          onToggle={(isOpen) => {
+            if (isOpen) onEnsureSourceLabels?.();
+          }}
         >
           <label className="graph-panel-search">
             <Search size={15} />
@@ -209,7 +219,7 @@ export function GraphControlPanel({
             ]}
           />
           <SelectControl
-            label="来源文件"
+            label={sourceLabelsLoading ? "来源文件（加载名称中…）" : sourceLabelsHasMore ? "来源文件（按需已载入部分名称）" : "来源文件"}
             value={preferences.filters.sourceId}
             onChange={(sourceId) => setFilters({ sourceId })}
             options={[
@@ -250,7 +260,7 @@ export function GraphControlPanel({
             label="最低引用数"
             value={preferences.filters.minRefCount}
             min={0}
-            max={Math.max(10, ...activeNodes.map((node) => node.ref_count))}
+            max={maxNodeRefCount(activeNodes, 10)}
             step={1}
             unit="次"
             onChange={(minRefCount) => setFilters({ minRefCount })}
@@ -437,6 +447,7 @@ function ControlSection({
   description,
   defaultOpen = false,
   resetKey,
+  onToggle,
   children,
 }: {
   icon: ReactNode;
@@ -444,13 +455,18 @@ function ControlSection({
   description: string;
   defaultOpen?: boolean;
   resetKey?: string | number | boolean;
+  onToggle?: (open: boolean) => void;
   children: ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   useEffect(() => setOpen(defaultOpen), [defaultOpen, resetKey]);
   return (
     <section className={`graph-control-card ${open ? "is-open" : ""}`}>
-      <button className="graph-control-card__toggle" type="button" title={description} aria-expanded={open} onClick={() => setOpen((value) => !value)}>
+      <button className="graph-control-card__toggle" type="button" title={description} aria-expanded={open} onClick={() => setOpen((value) => {
+        const next = !value;
+        onToggle?.(next);
+        return next;
+      })}>
         <span className="graph-control-card__icon">{icon}</span>
         <span><strong>{title}</strong></span>
         <ChevronDown size={16} />

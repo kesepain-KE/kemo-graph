@@ -3,6 +3,7 @@ import json
 import sqlite3
 from typing import Any
 from core.storage.fulltext import compile_fulltext
+from core.storage.current_graph import project_current
 
 _SCHEMA = """
 BEGIN IMMEDIATE;
@@ -49,6 +50,7 @@ def search_nodes(
     if not expression:
         return result
     connection.execute("BEGIN")
+    project_current(connection)
     if literal:
         selection = (
             "FROM nodes n WHERE instr(lower(n.keyword || ' ' || coalesce(n.summary,'') || ' ' || "

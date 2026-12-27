@@ -9,6 +9,19 @@ type PinLookup = {
   has: (index: number) => boolean;
 };
 
+export function checkPositionOverlaps(
+  positions: Float32Array<ArrayBufferLike>,
+  collisionRadii: Float32Array<ArrayBufferLike>,
+  world: LayoutWorld,
+): CollisionResolution {
+  const count = collisionRadii.length;
+  if (positions.length !== count * 2) {
+    throw new Error("节点碰撞输入维度不一致");
+  }
+  if (count < 2) return { overlaps: 0, maxOverlap: 0 };
+  return resolveCollisionPass(positions, collisionRadii, world, undefined, false);
+}
+
 export function resolvePositionCollisions(
   positions: Float32Array<ArrayBufferLike>,
   collisionRadii: Float32Array<ArrayBufferLike>,

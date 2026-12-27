@@ -1,0 +1,41 @@
+{
+  "format_version": "kemo-bench-quality-v1",
+  "dataset_id": "synthetic-quality-smoke-v1",
+  "description": "Synthetic metric-calculation fixture only; not a real retrieval corpus and not evidence of semantic quality.",
+  "k": 10,
+  "gain": "exponential",
+  "queries": [
+    {
+      "query_id": "q1",
+      "query_text": "synthetic query one",
+      "judgments": [
+        {"doc_id": "d1", "grade": 3},
+        {"doc_id": "d2", "grade": 1}
+      ]
+    },
+    {
+      "query_id": "q2",
+      "query_text": "synthetic query two",
+      "judgments": [
+        {"doc_id": "d4", "grade": 2},
+        {"doc_id": "d5", "grade": 2}
+      ]
+    },
+    {
+      "query_id": "q3",
+      "query_text": "synthetic query three",
+      "judgments": [
+        {"doc_id": "d7", "grade": 1}
+      ]
+    },
+    {
+      "query_id": "q4",
+      "query_text": "synthetic query four",
+      "judgments": [
+        {"doc_id": "d9", "grade": 3},
+        {"doc_id": "d10", "grade": 2},
+        {"doc_id": "d11", "grade": 1}
+      ]
+    }
+  ]
+}

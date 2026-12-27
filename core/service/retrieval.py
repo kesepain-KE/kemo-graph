@@ -5,6 +5,7 @@ import json
 import time
 from typing import Any, Callable
 from core.service.context import ServiceContext
+from core.storage.current_graph import connect_current_graph, filter_candidates, retrieval_instant
 from core.observability import trace_query
 from core.observability import query_step, step_status
 
@@ -263,6 +264,7 @@ class RetrievalService:
             "retrieval": retrieval,
         }
 
+    @retrieval_instant()
     def query_global_uncached(
         self,
         normalized_query: str,
@@ -275,6 +277,7 @@ class RetrievalService:
             normalized_query,
             top_k=top_k,
         )
+        _, communities = filter_candidates(owner.paths, [], communities)
         if not communities:
             return {
                 "query": normalized_query,
@@ -285,9 +288,7 @@ class RetrievalService:
 
         group_ids = [str(item["group_id"]) for item in communities]
         placeholders = ",".join("?" for _ in group_ids)
-        from core.storage import connect_graph
-
-        connection = connect_graph(owner.paths)
+        connection = connect_current_graph(owner.paths)
         try:
             group_rows = connection.execute(
                 f"""

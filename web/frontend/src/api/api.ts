@@ -129,8 +129,8 @@ type Transport = typeof request;
 export function readEndpoints(request: Transport) {
   return {
     status: () => request<StatusData>("/status", { timeoutMs: 5_000 }),
-    graphVisualizationMeta: () =>
-      request<GraphVisualizationMetaData>("/graph/visualization/meta"),
+    graphVisualizationMeta: (signal?: AbortSignal) =>
+      request<GraphVisualizationMetaData>("/graph/visualization/meta", { signal }),
     searchGraphNodes: (query: string, offset = 0, signal?: AbortSignal) =>
       request<GraphNodeSearchData>(`/graph/search?${new URLSearchParams({ query, offset: String(offset), limit: "20" })}`, { signal }),
     getNode: (nodeId: string, signal?: AbortSignal) =>
@@ -139,6 +139,7 @@ export function readEndpoints(request: Transport) {
       page = 1,
       pageSize = 1000,
       expectedRevision?: string,
+      signal?: AbortSignal,
     ) => {
       const parameters = new URLSearchParams({
         page: String(page),
@@ -147,12 +148,14 @@ export function readEndpoints(request: Transport) {
       if (expectedRevision) parameters.set("expected_revision", expectedRevision);
       return request<GraphVisualizationNodesData>(
         `/graph/visualization/nodes?${parameters.toString()}`,
+        { signal },
       );
     },
     graphVisualizationEdges: (
       page = 1,
       pageSize = 2000,
       expectedRevision?: string,
+      signal?: AbortSignal,
     ) => {
       const parameters = new URLSearchParams({
         page: String(page),
@@ -161,6 +164,7 @@ export function readEndpoints(request: Transport) {
       if (expectedRevision) parameters.set("expected_revision", expectedRevision);
       return request<GraphVisualizationEdgesData>(
         `/graph/visualization/edges?${parameters.toString()}`,
+        { signal },
       );
     },
     graphNeighborhood: (
@@ -171,6 +175,7 @@ export function readEndpoints(request: Transport) {
         limit?: number;
         edgeLimit?: number;
         expectedRevision?: string;
+        signal?: AbortSignal;
       } = {},
     ) => {
       const parameters = new URLSearchParams();
@@ -186,6 +191,7 @@ export function readEndpoints(request: Transport) {
       const query = parameters.size ? `?${parameters.toString()}` : "";
       return request<GraphNeighborhoodData>(
         `/graph/neighborhood/${encodeURIComponent(nodeId)}${query}`,
+        { signal: options.signal },
       );
     },
     getDocuments: (

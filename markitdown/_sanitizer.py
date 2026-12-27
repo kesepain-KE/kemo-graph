@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+from array import array
 
 
 _MARKDOWN_IMAGE_RE = re.compile(
@@ -41,6 +42,7 @@ _DATA_URI_RE = re.compile(
     r"data:[^\s<>\"')]+",
     re.IGNORECASE,
 )
+_LONG_LINE_RE = re.compile(r"^[^\n]{2048,}$", re.MULTILINE)
 _LONG_BASE64_LINE_RE = re.compile(r"[A-Za-z0-9+/=_-]{2048,}")
 _INVISIBLE_OBJECT_RE = re.compile(r"[\ufffc\ufffe\uffff]")
 
@@ -93,7 +95,7 @@ def _looks_like_base64_payload(value: str) -> bool:
     return sum(classes) >= 3
 
 
-def sanitize_knowledge_markdown(text: str) -> str:
+def sanitize_knowledge_markdown(text: str, *, offsets: array | None = None) -> str:
     """只保留适合知识索引的文本，并保持可读的 Markdown 结构。
 
     该函数不读取文件、不访问网络且是幂等的。它不会根据文件名或哈希
@@ -102,15 +104,46 @@ def sanitize_knowledge_markdown(text: str) -> str:
     """
 
     value = str(text)
-    value = _SCRIPT_STYLE_RE.sub("", value)
-    value = _HTML_COMMENT_RE.sub("", value)
-    value = _MARKDOWN_IMAGE_RE.sub(_replace_markdown_image, value)
-    value = _MARKDOWN_REFERENCE_IMAGE_RE.sub(_replace_markdown_image, value)
-    value = _MEDIA_TAG_RE.sub(_replace_media_tag, value)
-    value = _MEDIA_VOID_TAG_RE.sub(_replace_media_tag, value)
-    value = _DATA_URI_RE.sub("[二进制内容已清理]", value)
-    value = _INVISIBLE_OBJECT_RE.sub("", value)
-    return _remove_long_base64_lines(value)
+
+    def substitute(pattern, replacement):
+        nonlocal value
+        if offsets is None:
+            value = pattern.sub(replacement, value)
+            return
+
+        # Track unchanged Unicode code points only. Never map a generated
+        # placeholder back onto the content it replaced.
+        cursor = 0
+        mapped = array("q")
+
+        def replace(match):
+            nonlocal cursor
+            if not offsets:
+                offsets.extend(range(len(value)))
+            result = replacement(match) if callable(replacement) else replacement
+            mapped.extend(offsets[cursor:match.start()])
+            if result == match.group():
+                mapped.extend(offsets[match.start():match.end()])
+            else:
+                mapped.extend(array("q", [-1]) * len(result))
+            cursor = match.end()
+            return result
+
+        value = pattern.sub(replace, value)
+        if cursor:
+            mapped.extend(offsets[cursor:])
+            offsets[:] = mapped
+
+    substitute(_SCRIPT_STYLE_RE, "")
+    substitute(_HTML_COMMENT_RE, "")
+    substitute(_MARKDOWN_IMAGE_RE, _replace_markdown_image)
+    substitute(_MARKDOWN_REFERENCE_IMAGE_RE, _replace_markdown_image)
+    substitute(_MEDIA_TAG_RE, _replace_media_tag)
+    substitute(_MEDIA_VOID_TAG_RE, _replace_media_tag)
+    substitute(_DATA_URI_RE, "[二进制内容已清理]")
+    substitute(_INVISIBLE_OBJECT_RE, "")
+    substitute(_LONG_LINE_RE, lambda m: _remove_long_base64_lines(m.group()))
+    return value
 
 
 __all__ = ["sanitize_knowledge_markdown"]

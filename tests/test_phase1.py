@@ -187,6 +187,11 @@ class DatabaseTests(unittest.TestCase):
                     "entity_mentions",
                     "relation_mentions",
                     "mention_nodes",
+                    "node_terms",
+                    "node_grams",
+                    "node_terms_pending",
+                    "fact_versions",
+                    "fact_status_events",
                 },
             )
             self.assertEqual(
@@ -197,6 +202,12 @@ class DatabaseTests(unittest.TestCase):
                     "embeddings",
                     "entity_embeddings",
                     "community_embeddings",
+                    "chunk_fts_v1",
+                    "chunk_simple", "chunk_simple_data", "chunk_simple_idx",
+                    "chunk_simple_docsize", "chunk_simple_config",
+                    "chunk_trigram", "chunk_trigram_data", "chunk_trigram_idx",
+                    "chunk_trigram_docsize", "chunk_trigram_config",
+                    "chunk_short", "chunk_short_data", "chunk_short_idx", "chunk_short_config",
                 },
             )
             self.assertIn(

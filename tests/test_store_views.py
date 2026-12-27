@@ -72,8 +72,23 @@ def seed(paths, name):
 
 
 def snapshot(root):
-    return {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-            for path in root.rglob("*")}
+    state = {}
+    sidecars = set()
+    for path in sorted(root.rglob("*")):
+        key = str(path.relative_to(root))
+        if not path.is_file():
+            state[key] = None
+            continue
+        if path in sidecars:
+            continue
+        data = path.read_bytes()
+        state[key] = hashlib.sha256(data).hexdigest()
+        if data.startswith(b"SQLite format 3\0"):
+            sidecars.update(path.with_name(path.name + suffix) for suffix in ("-wal", "-shm"))
+            # 主文件不含尚未 checkpoint 的提交，另核对 SQLite 读到的完整镜像。
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+                state[key] = (state[key], hashlib.sha256(db.serialize()).hexdigest())
+    return state
 
 
 def test_default_and_registration_boundaries(tmp_path):

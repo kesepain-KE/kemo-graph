@@ -1,5 +1,6 @@
 from __future__ import annotations
 import time
+from contextlib import closing
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -13,6 +14,26 @@ from core.common import elapsed_ms as _elapsed_ms
 from core.rag.fusion import _fuse_vector_hits
 from core.rag.validation import _validate_prepared_query
 from core.rag.vectors import _validate_vector_space_id
+
+
+def _validate_auxiliary_query(query: str, top_k: int) -> None:
+    if not isinstance(query, str) or not query.strip():
+        raise RAGQueryError("query 必须是非空字符串")
+    if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
+        raise RAGQueryError("top_k 必须是大于等于 1 的整数")
+
+
+def _auxiliary_limit(prepared: PreparedQuery, top_k: int, pool_size: int) -> int:
+    return max(top_k * 2, pool_size) if len(prepared.plan.variants) > 1 else top_k
+
+
+def _rank_auxiliary(vector_scores: Mapping[int, float], object_by_vector: Mapping[int, str],
+                    details: Mapping[str, dict[str, Any]], weight: float) -> list[dict[str, Any]]:
+    return [
+        {**details[object_by_vector[i]], "score": float(score) * weight}
+        for i, score in sorted(vector_scores.items(), key=lambda item: item[1], reverse=True)
+    ]
+
 
 class RAGAuxiliary:
     """Entity and community vector operations sharing one engine runtime."""
@@ -83,22 +104,8 @@ class RAGAuxiliary:
         pending_placeholders = ",".join("?" for _ in pending_ids)
         connection = connect_rag(self.engine.paths)
         try:
-            retained_spaces = {
-                _validate_vector_space_id(row["vector_space_id"])
-                for row in connection.execute(
-                    f"""
-                    SELECT DISTINCT vector_space_id FROM {table}
-                    WHERE {id_column} NOT IN ({pending_placeholders})
-                    """,
-                    tuple(pending_ids),
-                ).fetchall()
-            }
-            if retained_spaces.difference({vector_space_id}):
-                raise IndexIntegrityError(
-                    f"不能在 {table} 中混用 vector_space_id："
-                    f"现有={sorted(retained_spaces)}，新增={vector_space_id}"
-                )
             connection.execute("BEGIN IMMEDIATE")
+            manager.prepare(connection)
             old_vector_ids = [
                 int(row["vector_id"])
                 for row in connection.execute(
@@ -113,6 +120,12 @@ class RAGAuxiliary:
                 f"DELETE FROM {table} WHERE {id_column} IN ({pending_placeholders})",
                 tuple(pending_ids),
             )
+            retained_space = manager.retained_space(connection)
+            if retained_space and retained_space != vector_space_id:
+                raise IndexIntegrityError(
+                    f"不能在 {table} 中混用 vector_space_id："
+                    f"现有={retained_space}，新增={vector_space_id}"
+                )
             now = datetime.now(timezone.utc).isoformat()
             new_vector_ids: list[int] = []
             for (object_id, summary), vector in zip(pending, matrix, strict=True):
@@ -148,7 +161,7 @@ class RAGAuxiliary:
             manager.replace(old_vector_ids, new_vector_ids, matrix)
         except Exception as replace_error:
             try:
-                self._rebuild_auxiliary_index(kind)
+                manager.ensure()
             except Exception as rebuild_error:
                 raise IndexIntegrityError(
                     f"{kind} FAISS 增量替换失败，且无法从 SQLite 恢复："
@@ -174,10 +187,7 @@ class RAGAuxiliary:
         *,
         prepared_query: PreparedQuery | None = None,
     ) -> list[dict[str, Any]]:
-        if not isinstance(query, str) or not query.strip():
-            raise RAGQueryError("query 必须是非空字符串")
-        if isinstance(top_k, bool) or not isinstance(top_k, int) or top_k < 1:
-            raise RAGQueryError("top_k 必须是大于等于 1 的整数")
+        _validate_auxiliary_query(query, top_k)
         _, _, manager = self._auxiliary_spec(kind)
         if manager.count == 0:
             return []
@@ -191,10 +201,8 @@ class RAGAuxiliary:
                 f"查询向量空间与 {kind} 索引不一致："
                 f"查询={embedding.vector_space_id}，索引={database_space}"
             )
-        per_query_limit = top_k
-        if len(prepared.plan.variants) > 1:
-            per_query_limit = max(top_k * 2, self.engine.settings.query_planning.candidate_pool_size)
-        raw_hits = manager.search(embedding.vectors, per_query_limit)
+        per_query_limit = _auxiliary_limit(prepared, top_k, self.engine.settings.query_planning.candidate_pool_size)
+        raw_hits = manager.search(embedding.vectors, per_query_limit, expected_space=database_space)
         vector_scores = _fuse_vector_hits(
             raw_hits,
             prepared.plan.weights,
@@ -278,16 +286,7 @@ class RAGAuxiliary:
                 f"{table} 引用了不存在的图谱对象：{sorted(missing_objects)}"
             )
 
-        results: list[dict[str, Any]] = []
-        for vector_id, score in sorted(
-            vector_scores.items(),
-            key=lambda item: item[1],
-            reverse=True,
-        ):
-            detail = details[object_by_vector[vector_id]].copy()
-            detail["score"] = float(score) * weight
-            results.append(detail)
-        return results
+        return _rank_auxiliary(vector_scores, object_by_vector, details, weight)
 
     def _delete_auxiliary_vectors(
         self,
@@ -302,6 +301,7 @@ class RAGAuxiliary:
         connection = connect_rag(self.engine.paths)
         try:
             connection.execute("BEGIN IMMEDIATE")
+            manager.prepare(connection)
             vector_ids = [
                 int(row["vector_id"])
                 for row in connection.execute(
@@ -325,7 +325,7 @@ class RAGAuxiliary:
         try:
             manager.delete(vector_ids)
         except Exception:
-            self._rebuild_auxiliary_index(kind)
+            manager.ensure()
         return len(vector_ids)
 
     def _ensure_entity_index_consistency(self) -> None:
@@ -336,50 +336,22 @@ class RAGAuxiliary:
 
     def _ensure_auxiliary_index_consistency(self, kind: str) -> None:
         _, _, manager = self._auxiliary_spec(kind)
-        database_ids = self._database_auxiliary_vector_ids(kind)
-        if manager.index_path.exists():
-            try:
-                manager.load()
-                if manager.ids == database_ids:
-                    return
-            except IndexIntegrityError:
-                pass
-        self._rebuild_auxiliary_index(kind)
+        manager.ensure()
 
     def _rebuild_auxiliary_index(self, kind: str) -> int:
-        table, _, manager = self._auxiliary_spec(kind)
-        connection = connect_rag(self.engine.paths)
-        try:
-            rows = connection.execute(
-                f"""
-                SELECT vector_id, vector_blob, dimensions, model_name,
-                       vector_space_id FROM {table} ORDER BY vector_id
-                """
-            ).fetchall()
-        finally:
-            connection.close()
-        vector_ids, matrix = self._validated_auxiliary_matrix(rows, table)
-        manager.rebuild(vector_ids, matrix)
-        self.engine._log_event(
-            "faiss_rebuild",
-            f"kind={kind}, vectors={len(vector_ids)}",
-        )
-        return len(vector_ids)
+        _, _, manager = self._auxiliary_spec(kind)
+        count = manager.compact(force=True)
+        self.engine._log_event("faiss_rebuild", f"kind={kind}, vectors={count}")
+        return count
 
     def _database_auxiliary_vector_ids(self, kind: str) -> set[int]:
-        table, _, _ = self._auxiliary_spec(kind)
+        table, _, manager = self._auxiliary_spec(kind)
+        manager.ensure()
         connection = connect_rag(self.engine.paths)
         try:
-            rows = connection.execute(
-                f"""
-                SELECT vector_id, vector_blob, dimensions, model_name,
-                       vector_space_id FROM {table}
-                """
-            ).fetchall()
+            return {int(row[0]) for row in connection.execute(f"SELECT vector_id FROM {table}")}
         finally:
             connection.close()
-        self._validated_auxiliary_matrix(rows, table)
-        return {int(row["vector_id"]) for row in rows}
 
     def _validated_auxiliary_matrix(
         self,
@@ -423,118 +395,49 @@ class RAGAuxiliary:
         return vector_ids, matrix
 
     def _auxiliary_vector_space_id(self, kind: str) -> str | None:
-        table, _, _ = self._auxiliary_spec(kind)
-        connection = connect_rag(self.engine.paths)
-        try:
-            rows = connection.execute(
-                f"SELECT vector_id, vector_space_id FROM {table}"
-            ).fetchall()
-        finally:
-            connection.close()
-        spaces = {
-            _validate_vector_space_id(row["vector_space_id"], int(row["vector_id"]))
-            for row in rows
-        }
-        if len(spaces) > 1:
-            raise IndexIntegrityError(
-                f"{table} 包含多个 vector_space_id：{sorted(spaces)}"
-            )
-        return next(iter(spaces), None)
+        return self._auxiliary_spec(kind)[2].space
 
     def _prune_stale_auxiliary_embeddings(self) -> None:
-        graph = connect_graph(self.engine.paths)
-        try:
-            entity_hashes = {
-                str(row["node_id"]): _summary_hash(str(row["summary"]))
-                for row in graph.execute("SELECT node_id, summary FROM nodes").fetchall()
-            }
-            community_hashes = {
-                str(row["group_id"]): _summary_hash(str(row["summary"]))
-                for row in graph.execute(
-                    "SELECT group_id, summary FROM groups"
-                ).fetchall()
-            }
-        finally:
-            graph.close()
-        connection = connect_rag(self.engine.paths)
-        try:
-            stale_by_table: list[tuple[str, list[int]]] = []
-            for table, id_column, expected_hashes in (
-                ("entity_embeddings", "node_id", entity_hashes),
-                ("community_embeddings", "group_id", community_hashes),
-            ):
-                rows = connection.execute(
-                    f"""
-                    SELECT vector_id, {id_column}, summary_hash, vector_blob,
-                           dimensions, model_name FROM {table}
-                    """
-                ).fetchall()
-                stale_ids = [
-                    int(row["vector_id"])
-                    for row in rows
-                    if not _auxiliary_row_matches_graph(
-                        row,
-                        expected_hashes.get(str(row[id_column])),
-                        self.engine.settings,
-                    )
-                ]
-                if stale_ids:
-                    stale_by_table.append((table, stale_ids))
-            if stale_by_table:
-                connection.execute("BEGIN IMMEDIATE")
-                for table, stale_ids in stale_by_table:
-                    placeholders = ",".join("?" for _ in stale_ids)
-                    connection.execute(
-                        f"DELETE FROM {table} WHERE vector_id IN ({placeholders})",
-                        tuple(stale_ids),
-                    )
-                connection.commit()
-        except Exception:
-            if connection.in_transaction:
-                connection.rollback()
-            raise
-        finally:
-            connection.close()
+        # Bound both graph and vector working sets; never fetch all BLOBs.
+        for kind in ("entity", "community"):
+            table, column, manager = self._auxiliary_spec(kind)
+            graph_table = "nodes" if kind == "entity" else "groups"
+            batch = self.engine.settings.vector_search.flat_batch_size
+            with closing(connect_graph(self.engine.paths)) as graph, closing(connect_rag(self.engine.paths)) as rag:
+                cursor = rag.execute(f"SELECT * FROM {table} ORDER BY vector_id")
+                while rows := cursor.fetchmany(batch):
+                    params = ",".join("?" for _ in rows)
+                    hashes = {
+                        row[column]: _summary_hash(str(row["summary"]))
+                        for row in graph.execute(
+                            f"SELECT {column},summary FROM {graph_table} WHERE {column} IN ({params})",
+                            tuple(row[column] for row in rows),
+                        )
+                    }
+                    stale = []
+                    for row in rows:
+                        if (row["model_name"] != self.engine.settings.models.embedding
+                                or row["dimensions"] != manager.dimensions):
+                            raise IndexIntegrityError(f"{table} 模型或维度不一致，需重新 embedding")
+                        if not _auxiliary_row_matches_graph(row, hashes.get(row[column]), self.engine.settings):
+                            stale.append((row["vector_id"],))
+                    if stale:
+                        if not rag.in_transaction:
+                            rag.execute("BEGIN IMMEDIATE")
+                            manager.prepare(rag)
+                        rag.executemany(f"DELETE FROM {table} WHERE vector_id=?", stale)
+                rag.commit()
         self._refresh_entity_embedding_flags()
 
-    def _refresh_entity_embedding_flags(self) -> None:
-        rag = connect_rag(self.engine.paths)
-        try:
-            node_ids = {
-                str(row["node_id"])
-                for row in rag.execute(
-                    "SELECT node_id FROM entity_embeddings"
-                ).fetchall()
-            }
-        finally:
-            rag.close()
-        graph = connect_graph(self.engine.paths)
-        try:
-            current_flagged = {
-                str(row["node_id"])
-                for row in graph.execute(
-                    "SELECT node_id FROM nodes WHERE has_entity_embedding = 1"
-                ).fetchall()
-            }
-            if current_flagged == node_ids:
-                return
-            graph.execute("BEGIN IMMEDIATE")
-            graph.execute("UPDATE nodes SET has_entity_embedding = 0 WHERE has_entity_embedding != 0")
-            if node_ids:
-                placeholders = ",".join("?" for _ in node_ids)
-                graph.execute(
-                    f"""
-                    UPDATE nodes SET has_entity_embedding = 1
-                    WHERE node_id IN ({placeholders})
-                    """,
-                    tuple(sorted(node_ids)),
-                )
-            graph.commit()
-        except Exception:
-            graph.rollback()
-            raise
-        finally:
-            graph.close()
+    def _refresh_entity_embedding_flags(self, node_ids=None) -> None:
+        with closing(connect_graph(self.engine.paths)) as graph, graph:
+            graph.execute("ATTACH DATABASE ? AS vectors", (str(self.engine.paths.rag_db),))
+            present = "EXISTS (SELECT 1 FROM vectors.entity_embeddings e WHERE e.node_id=nodes.node_id)"
+            sql = f"UPDATE nodes SET has_entity_embedding={present} WHERE has_entity_embedding!={present}"
+            if node_ids is None:
+                graph.execute(sql)
+            else:
+                graph.executemany(sql + " AND node_id=?", ((value.strip(),) for value in node_ids))
 
     def _auxiliary_spec(
         self,

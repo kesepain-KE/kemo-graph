@@ -1,18 +1,23 @@
 import {
+  AlertTriangle,
+  Download,
   Globe2,
+  Layers,
   Maximize2,
   Minimize2,
   Network,
+  PlusCircle,
   Settings2,
+  XCircle,
 } from "lucide-react";
 import {
+  useCallback,
   useEffect,
   useImperativeHandle,
   useMemo,
   useRef,
   useState,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent,
 } from "react";
 import { useStore } from "../context/StoreContext";
 import { useSearchParams } from "react-router-dom";
@@ -33,13 +38,23 @@ import {
   type GraphViewportHandle,
 } from "../features/graph/GraphViewport";
 import {
+  DEFAULT_INITIAL_LOAD_BUDGET,
+  GraphGenerationGate,
+  isAbortError,
   isGraphRevisionChanged,
-  loadGlobalEdges,
-  loadGraphSourceLabels,
-  loadGraphCatalog,
+  loadGraphFullSnapshot,
+  loadGraphSourceLabelsOnDemand,
+  loadInitialGraphSnapshot,
+  loadMoreGraphPages,
+  mergeNeighborhoodIntoSnapshot,
   type GraphCatalog,
+  type GraphLoadedSnapshot,
+  type GraphLoadProgress,
 } from "../features/graph/data/GraphDataLoader";
-import { makeLayoutCacheKey } from "../features/graph/data/GraphPositionCache";
+import {
+  makeLayoutCacheKey,
+  makeTopologySignature,
+} from "../features/graph/data/GraphPositionCache";
 import {
   cloneDefaults,
   loadGraphPreferences,
@@ -47,14 +62,30 @@ import {
   saveGraphPreferences,
 } from "../features/graph/graphPreferences";
 import type {
+  GraphNodeKind,
   GraphRenderScene,
 } from "../features/graph/engine/GraphRenderer";
-import type { LayoutRuntimeStatus } from "../features/graph/engine/layoutTypes";
+import { LayoutController } from "../features/graph/engine/LayoutController";
+import type {
+  ForceSettings,
+  LayoutRuntimeStatus,
+} from "../features/graph/engine/layoutTypes";
 import { trimSegmentForNodeProtection } from "../features/graph/engine/hitTesting";
 import {
   calculateLayoutWorld,
   graphNodeCollisionRadius,
 } from "../features/graph/engine/layoutTypes";
+import {
+  applySvgHardLimits,
+  extractCommunityGroupId,
+  isCommunitySuperNodeId,
+  isCoreGraphNode,
+  LOD_LABELS,
+  maxNodeRefCount,
+  projectGraphForLod,
+  SVG_HARD_LIMITS,
+  type GraphLodLevel,
+} from "../features/graph/lod/graphLod";
 import { buildReadableRelationPaths } from "../features/graph/relationPaths";
 import {
   computeInitialLayout,
@@ -74,6 +105,12 @@ type Interaction =
   | { kind: "node"; nodeId: string };
 
 const SVG_NODE_POINTER_SAFETY = 12;
+const LOD_ORDER: readonly GraphLodLevel[] = [
+  "community",
+  "core",
+  "standard",
+  "local_detail",
+];
 
 function nodeRadius(node: GraphNode): number {
   return Math.min(48, 27 + Math.sqrt(Math.max(1, node.ref_count)) * 5.5);
@@ -81,13 +118,6 @@ function nodeRadius(node: GraphNode): number {
 
 function graphLabel(value: string, max = 12): string {
   return value.length > max ? `${value.slice(0, max)}…` : value;
-}
-
-function isCoreNode(node: GraphNode, maxRefCount: number): boolean {
-  const explicitlyCore = [node.keyword, ...node.aliases, ...node.tags].some(
-    (value) => /(^|[\s_-])core([\s_-]|$)|核心/i.test(value),
-  );
-  return explicitlyCore || node.ref_count >= Math.max(3, Math.ceil(maxRefCount * 0.65));
 }
 
 function GraphCanvas({
@@ -98,6 +128,8 @@ function GraphCanvas({
   onSelectEdge,
   controlsRef,
   focusRequest,
+  svgTruncationNote,
+  onSwitchToGpu,
 }: {
   nodes: PositionedNode[];
   edges: GraphEdge[];
@@ -106,6 +138,8 @@ function GraphCanvas({
   onSelectEdge: (edgeId: string) => void;
   controlsRef: React.RefObject<Pick<GraphViewportHandle, "focusSelected" | "resetView">>;
   focusRequest: number;
+  svgTruncationNote?: string | null;
+  onSwitchToGpu?: () => void;
 }) {
   const svgRef = useRef<SVGSVGElement>(null);
   const interactionRef = useRef<Interaction | null>(null);
@@ -113,12 +147,17 @@ function GraphCanvas({
   const [pan, setPan] = useState<Point>({ x: 0, y: 0 });
   const [panMode, setPanMode] = useState(false);
   const [manualPositions, setManualPositions] = useState<Map<string, Point>>(new Map());
-  const layoutWorld = useMemo(() => calculateLayoutWorld(new Float32Array(
-    nodes.map((node) => graphNodeCollisionRadius(
-      node.ref_count,
-      scene.appearance.nodeScale,
-    )),
-  )), [nodes, scene.appearance.nodeScale]);
+  const layoutWorld = useMemo(() => {
+    const radii = new Float32Array(nodes.length);
+    for (let index = 0; index < nodes.length; index += 1) {
+      radii[index] = graphNodeCollisionRadius(
+        nodes[index].ref_count,
+        scene.appearance.nodeScale,
+      );
+    }
+    return calculateLayoutWorld(radii);
+  }, [nodes, scene.appearance.nodeScale]);
+  const maxRef = useMemo(() => maxNodeRefCount(scene.nodes, 1), [scene.nodes]);
 
   useEffect(() => {
     setManualPositions(new Map());
@@ -187,7 +226,8 @@ function GraphCanvas({
   useImperativeHandle(controlsRef, () => ({ focusSelected, resetView }));
   useEffect(() => { if (focusRequest > 0) focusSelected(); }, [focusRequest]);
 
-  const handleWheel = (event: WheelEvent<SVGSVGElement>) => {
+  const handleWheelRef = useRef<(event: globalThis.WheelEvent) => void>(() => {});
+  handleWheelRef.current = (event: globalThis.WheelEvent) => {
     event.preventDefault();
     const pointer = toCanvasPoint(event.clientX, event.clientY);
     const nextZoom = Math.min(2.2, Math.max(0.55, zoom - event.deltaY * 0.001));
@@ -203,6 +243,14 @@ function GraphCanvas({
     setZoom(nextZoom);
   };
 
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return undefined;
+    const listener = (event: globalThis.WheelEvent) => handleWheelRef.current(event);
+    svg.addEventListener("wheel", listener, { passive: false });
+    return () => svg.removeEventListener("wheel", listener);
+  }, [nodes.length]);
+
   if (!nodes.length) {
     return (
       <div className="graph-empty">
@@ -215,6 +263,15 @@ function GraphCanvas({
 
   return (
     <div className="graph-canvas-wrap">
+      {svgTruncationNote ? (
+        <div className="graph-svg-guard-banner" role="status">
+          <AlertTriangle size={13} />
+          <span>{svgTruncationNote}</span>
+          {onSwitchToGpu ? (
+            <button type="button" onClick={onSwitchToGpu}>切换 GPU 模式</button>
+          ) : null}
+        </div>
+      ) : null}
       <svg
         ref={svgRef}
         className="graph-svg"
@@ -237,7 +294,6 @@ function GraphCanvas({
         onPointerCancel={() => {
           interactionRef.current = null;
         }}
-        onWheel={handleWheel}
       >
         <defs>
           <pattern id="grid" width="34" height="34" patternUnits="userSpaceOnUse">
@@ -378,15 +434,15 @@ function GraphCanvas({
                   r={radius}
                   style={{ fill: visualStyle?.fill, stroke: visualStyle?.stroke }}
                 />
-                {shouldShowSvgNodeLabel(node, kind, selected, highlighted, scene, zoom) ? (
-                    <text
-                      textAnchor="middle"
-                      y="4"
-                      style={{ fill: visualStyle?.text, opacity: scene.appearance.labelOpacity }}
-                    >
-                      {graphLabel(node.keyword)}
-                    </text>
-                  ) : null}
+                {shouldShowSvgNodeLabel(node, kind, selected, highlighted, scene, zoom, maxRef) ? (
+                  <text
+                    textAnchor="middle"
+                    y="4"
+                    style={{ fill: visualStyle?.text, opacity: scene.appearance.labelOpacity }}
+                  >
+                    {graphLabel(node.keyword)}
+                  </text>
+                ) : null}
               </g>
             );
           })}
@@ -402,35 +458,118 @@ function GraphCanvas({
 
 function SvgGraphFallback({
   scene,
+  forceSettings,
+  layoutKey,
   onSelect,
   onSelectEdge,
+  onLayoutStatus,
+  onSwitchToGpu,
   controlsRef,
   focusRequest,
 }: {
   scene: GraphRenderScene;
+  forceSettings: ForceSettings;
+  layoutKey: string;
   onSelect: (nodeId: string) => void;
   onSelectEdge: (edgeId: string) => void;
+  onLayoutStatus?: (status: LayoutRuntimeStatus) => void;
+  onSwitchToGpu?: () => void;
   controlsRef: React.RefObject<Pick<GraphViewportHandle, "focusSelected" | "resetView">>;
   focusRequest: number;
 }) {
-  const positioned = useMemo(
-    () => computeForceLayout(
-      scene.nodes,
+  const limited = useMemo(
+    () => applySvgHardLimits(scene.nodes, scene.edges, {
+      selectedId: scene.selectedId,
+      selectedEdgeId: scene.selectedEdgeId,
+      highlightedIds: scene.highlightedIds,
+      relatedNodeIds: scene.relatedNodeIds,
+    }),
+    [
       scene.edges,
-      180,
-      scene.appearance.nodeScale,
-    ),
-    [scene.appearance.nodeScale, scene.edges, scene.nodes],
+      scene.highlightedIds,
+      scene.nodes,
+      scene.relatedNodeIds,
+      scene.selectedEdgeId,
+      scene.selectedId,
+    ],
   );
+
+  // Instant non-blocking initial coordinates: never run unbounded synchronous O(N^2) force layout.
+  const initialNodes = useMemo(() => {
+    const hasWorker = "Worker" in globalThis;
+    if (!hasWorker && limited.nodes.length <= SVG_HARD_LIMITS.maxSyncForceNodes) {
+      return computeForceLayout(
+        limited.nodes,
+        limited.edges,
+        SVG_HARD_LIMITS.maxSyncForceIterations,
+        scene.appearance.nodeScale,
+      );
+    }
+    return computeInitialLayout(limited.nodes, scene.appearance.nodeScale);
+  }, [limited.edges, limited.nodes, scene.appearance.nodeScale]);
+
+  const [workerCoords, setWorkerCoords] = useState<Map<string, Point> | null>(null);
+  const onLayoutStatusRef = useRef(onLayoutStatus);
+  onLayoutStatusRef.current = onLayoutStatus;
+
+  useEffect(() => {
+    setWorkerCoords(null);
+    if (!("Worker" in globalThis) || initialNodes.length === 0) return undefined;
+    const controller = new LayoutController(
+      (nodeIds, positions) => {
+        const next = new Map<string, Point>();
+        for (let index = 0; index < nodeIds.length; index += 1) {
+          next.set(nodeIds[index], {
+            x: positions[index * 2],
+            y: positions[index * 2 + 1],
+          });
+        }
+        setWorkerCoords(next);
+      },
+      (status) => onLayoutStatusRef.current?.(status),
+    );
+    void controller.start(
+      initialNodes,
+      limited.edges,
+      forceSettings,
+      `${layoutKey}|svg`,
+      {
+        performanceMode: "compatible",
+        nodeScale: scene.appearance.nodeScale,
+      },
+    );
+    return () => controller.destroy();
+  }, [
+    forceSettings,
+    initialNodes,
+    layoutKey,
+    limited.edges,
+    scene.appearance.nodeScale,
+  ]);
+
+  const positioned = useMemo<PositionedNode[]>(() => {
+    if (!workerCoords) return initialNodes;
+    return initialNodes.map((node) => {
+      const point = workerCoords.get(node.node_id);
+      return point ? { ...node, x: point.x, y: point.y } : node;
+    });
+  }, [initialNodes, workerCoords]);
+
+  const truncationNote = limited.truncated
+    ? `SVG 元素上限：已显示 ${limited.nodes.length}/${scene.nodes.length} 节点，${limited.edges.length}/${scene.edges.length} 关系`
+    : null;
+
   return (
     <GraphCanvas
       nodes={positioned}
-      edges={scene.edges}
-      scene={{ ...scene, nodes: positioned }}
+      edges={limited.edges}
+      scene={{ ...scene, nodes: positioned, edges: limited.edges }}
       onSelect={onSelect}
       onSelectEdge={onSelectEdge}
       controlsRef={controlsRef}
       focusRequest={focusRequest}
+      svgTruncationNote={truncationNote}
+      onSwitchToGpu={onSwitchToGpu}
     />
   );
 }
@@ -457,12 +596,12 @@ function shouldShowSvgNodeLabel(
   highlighted: boolean,
   scene: GraphRenderScene,
   zoom: number,
+  maxRef: number,
 ): boolean {
   if (selected || highlighted) return true;
   if (scene.performance.labelDensity === "high") return scene.nodes.length <= 3000 || zoom >= 1.35;
   if (scene.performance.labelDensity === "low") return kind === "core" && (scene.nodes.length <= 800 || zoom >= 1.7);
   if (scene.nodes.length <= 500) return true;
-  const maxRef = Math.max(1, ...scene.nodes.map((item) => item.ref_count));
   return kind === "core" || node.ref_count >= Math.max(3, maxRef * 0.55) || zoom >= 1.6;
 }
 
@@ -470,15 +609,25 @@ export function GraphPage() {
   const viewportRef = useRef<GraphViewportHandle>(null);
   const fallbackRef = useRef<Pick<GraphViewportHandle, "focusSelected" | "resetView">>(null);
   const fullscreenRef = useRef<HTMLDivElement>(null);
+  const snapshotGateRef = useRef(new GraphGenerationGate());
+  const neighborhoodGateRef = useRef(new GraphGenerationGate());
+  const sourceLabelsGateRef = useRef(new GraphGenerationGate());
+
   const { client, id, portable } = useStore();
   const [searchParams, setSearchParams] = useSearchParams();
   const { refreshServerTasks } = useRuntimeTasks();
-  const [catalog, setCatalog] = useState<GraphCatalog | null>(null);
+
+  const [snapshot, setSnapshot] = useState<GraphLoadedSnapshot | null>(null);
   const [localGraph, setLocalGraph] = useState<GraphNeighborhoodData | null>(null);
-  const [globalEdges, setGlobalEdges] = useState<GraphEdge[] | null>(null);
+  const [lodLevel, setLodLevel] = useState<GraphLodLevel>("local_detail");
   const [sourceLabels, setSourceLabels] = useState<Map<string, string>>(new Map());
+  const [sourceLabelsLoaded, setSourceLabelsLoaded] = useState(false);
+  const [sourceLabelsLoading, setSourceLabelsLoading] = useState(false);
+  const [sourceLabelsHasMore, setSourceLabelsHasMore] = useState(false);
   const [preferences, setPreferences] = useState(portable ? cloneDefaults : loadGraphPreferences);
   const [loading, setLoading] = useState(true);
+  const [expanding, setExpanding] = useState(false);
+  const [loadProgress, setLoadProgress] = useState<GraphLoadProgress | null>(null);
   const [graphLoading, setGraphLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [rendererBackend, setRendererBackend] = useState("正在初始化");
@@ -496,8 +645,21 @@ export function GraphPage() {
 
   const viewMode = preferences.view.mode;
   const depth = preferences.view.depth;
+  const selectedIdRef = useRef(selectedId);
+  selectedIdRef.current = selectedId;
 
   useEffect(() => { if (!portable) saveGraphPreferences(preferences); }, [preferences, portable]);
+
+  useEffect(() => {
+    const snapshotGate = snapshotGateRef.current;
+    const neighborhoodGate = neighborhoodGateRef.current;
+    const sourceLabelsGate = sourceLabelsGateRef.current;
+    return () => {
+      snapshotGate.cancel();
+      neighborhoodGate.cancel();
+      sourceLabelsGate.cancel();
+    };
+  }, []);
 
   useEffect(() => {
     const syncFullscreenState = () => {
@@ -524,41 +686,161 @@ export function GraphPage() {
     return () => document.removeEventListener("fullscreenchange", syncFullscreenState);
   }, []);
 
-  const loadGraph = async (): Promise<boolean> => {
+  const ensureSourceLabels = useCallback(() => {
+    if (sourceLabelsLoaded || sourceLabelsLoading) return;
+    const gate = sourceLabelsGateRef.current;
+    const { generation, signal } = gate.begin();
+    setSourceLabelsLoading(true);
+    void loadGraphSourceLabelsOnDemand(client, {
+      maxPages: DEFAULT_INITIAL_LOAD_BUDGET.sourceLabelMaxPages,
+      portable,
+      signal,
+    }).then((result) => {
+      if (!gate.isCurrent(generation, signal)) return;
+      setSourceLabels(result.labels);
+      setSourceLabelsHasMore(result.hasMore);
+      setSourceLabelsLoaded(true);
+      setSourceLabelsLoading(false);
+    }).catch((caught: unknown) => {
+      if (!gate.isCurrent(generation, signal) || isAbortError(caught)) return;
+      setSourceLabelsLoading(false);
+    });
+  }, [client, portable, sourceLabelsLoaded, sourceLabelsLoading]);
+
+  const cancelActiveLoad = useCallback(() => {
+    snapshotGateRef.current.cancel();
+    setExpanding(false);
+    setLoadProgress(null);
+  }, []);
+
+  const loadGraph = useCallback(async (preferredNodeId?: string | null): Promise<boolean> => {
+    const gate = snapshotGateRef.current;
+    neighborhoodGateRef.current.cancel();
+    const { generation, signal } = gate.begin();
+
     setLoading(true);
+    setExpanding(false);
+    setLoadProgress(null);
     setError(null);
+
     try {
-      const [graph, labels] = await Promise.all([
-        loadGraphCatalog(client),
-        loadGraphSourceLabels(client).catch(() => new Map<string, string>()),
-      ]);
-      const edges = await loadGlobalEdges(graph.meta, client);
-      setCatalog(graph);
-      setSourceLabels(labels);
-      setLocalGraph(null);
-      setGlobalEdges(edges);
+      const requestedNode = preferredNodeId !== undefined
+        ? preferredNodeId
+        : (selectedIdRef.current ?? searchParams.get("node"));
+      const initial = await loadInitialGraphSnapshot(client, {
+        requestedNodeId: requestedNode,
+        depth,
+        signal,
+        onProgress: (progress) => {
+          if (gate.isCurrent(generation, signal)) {
+            setLoadProgress(progress);
+          }
+        },
+      });
+      if (!gate.isCurrent(generation, signal)) {
+        return false;
+      }
+      setSnapshot(initial);
+      setLocalGraph(initial.neighborhood);
       setSelectedEdgeId(null);
       setDetailEpoch((current) => current + 1);
-      const requestedNode = searchParams.get("node");
-      if (requestedNode && graph.nodes.some((node) => node.node_id === requestedNode)) {
-        setSelectedId(requestedNode);
-      } else if (graph.nodes.length) {
-        setSelectedId((current) => (
-          current && graph.nodes.some((node) => node.node_id === current)
-            ? current
-            : [...graph.nodes].sort((left, right) => right.ref_count - left.ref_count)[0].node_id
-        ));
-      } else {
-        setSelectedId(null);
-      }
+      setSelectedId(initial.anchorNodeId);
+      setLodLevel("local_detail");
       return true;
     } catch (caught) {
+      if (!gate.isCurrent(generation, signal) || isAbortError(caught)) {
+        return false;
+      }
       setError(caught instanceof Error ? caught.message : "无法加载图谱");
       return false;
     } finally {
-      setLoading(false);
+      if (gate.isCurrentGeneration(generation)) {
+        setLoading(false);
+        setLoadProgress(null);
+      }
     }
-  };
+  }, [client, depth, searchParams]);
+
+  const loadMorePages = useCallback(async () => {
+    if (!snapshot || snapshot.scope === "full" || expanding || loading) return;
+    const gate = snapshotGateRef.current;
+    const { generation, signal } = gate.begin();
+
+    setExpanding(true);
+    setError(null);
+    try {
+      const expanded = await loadMoreGraphPages(snapshot, client, {
+        nodePages: 1,
+        edgePages: 1,
+        signal,
+        onProgress: (progress) => {
+          if (gate.isCurrent(generation, signal)) {
+            setLoadProgress(progress);
+          }
+        },
+      });
+      if (!gate.isCurrent(generation, signal)) return;
+      setSnapshot(expanded);
+    } catch (caught) {
+      if (!gate.isCurrent(generation, signal) || isAbortError(caught)) {
+        return;
+      }
+      if (isGraphRevisionChanged(caught)) {
+        setError("图谱已更新，正在重新载入一致快照…");
+        void loadGraph();
+      } else {
+        setError(caught instanceof Error ? caught.message : "增量加载失败");
+      }
+    } finally {
+      if (gate.isCurrentGeneration(generation)) {
+        setExpanding(false);
+        setLoadProgress(null);
+      }
+    }
+  }, [client, expanding, loadGraph, loading, snapshot]);
+
+  const loadFullGraph = useCallback(async () => {
+    if (expanding || loading) return;
+    const gate = snapshotGateRef.current;
+    neighborhoodGateRef.current.cancel();
+    const { generation, signal } = gate.begin();
+
+    setExpanding(true);
+    setError(null);
+    try {
+      const full = await loadGraphFullSnapshot(client, {
+        signal,
+        onProgress: (progress) => {
+          if (gate.isCurrent(generation, signal)) {
+            setLoadProgress(progress);
+          }
+        },
+      });
+      if (!gate.isCurrent(generation, signal)) return;
+      setSnapshot(full);
+      setLocalGraph(null);
+      setDetailEpoch((current) => current + 1);
+      setSelectedId((current) => (
+        current && full.nodes.some((node) => node.node_id === current)
+          ? current
+          : full.anchorNodeId
+      ));
+      if (lodLevel === "community" && full.groups.length === 0) {
+        setLodLevel("local_detail");
+      }
+    } catch (caught) {
+      if (!gate.isCurrent(generation, signal) || isAbortError(caught)) {
+        return;
+      }
+      // Keep the existing bounded snapshot & view intact on failure.
+      setError(caught instanceof Error ? caught.message : "加载完整图谱失败");
+    } finally {
+      if (gate.isCurrentGeneration(generation)) {
+        setExpanding(false);
+        setLoadProgress(null);
+      }
+    }
+  }, [client, expanding, loading, lodLevel]);
 
   const summarizeGroups = async () => {
     if (portable) return;
@@ -574,61 +856,92 @@ export function GraphPage() {
   };
 
   useEffect(() => {
-    void loadGraph();
-    // The initial URL node is intentionally read only once.
+    sourceLabelsGateRef.current.cancel();
+    setSourceLabels(new Map());
+    setSourceLabelsLoaded(false);
+    setSourceLabelsLoading(false);
+    setSourceLabelsHasMore(false);
+    void loadGraph(searchParams.get("node"));
+    // Initial load re-runs when switching stores.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [client, id]);
 
   useEffect(() => {
-    if (!catalog || !selectedId) {
+    if (!snapshot || !selectedId || isCommunitySuperNodeId(selectedId)) {
       setGraphLoading(false);
       return undefined;
     }
-    let cancelled = false;
-    const loadActiveGraph = async () => {
-      setGraphLoading(true);
-      try {
-        if (viewMode === "local") {
-          setLocalGraph(null);
-          const neighborhood = await client.graphNeighborhood(selectedId, {
-            depth,
-            direction: "both",
-            limit: 5000,
-            edgeLimit: 20000,
-            expectedRevision: catalog.revision,
-          });
-          if (!cancelled) setLocalGraph(neighborhood);
-        } else {
-          setGraphLoading(false);
-        }
-      } catch (caught) {
-        if (!cancelled) {
-          if (isGraphRevisionChanged(caught)) {
-            setError("图谱刚刚发生更新，正在重新载入一致快照…");
-            void loadGraph();
-          } else {
-            setError(caught instanceof Error ? caught.message : "无法加载图谱数据");
-          }
-        }
-      } finally {
-        if (!cancelled) setGraphLoading(false);
-      }
-    };
-    void loadActiveGraph();
-    return () => {
-      cancelled = true;
-    };
-  }, [catalog, depth, selectedId, viewMode]);
+    const alreadyMatches = localGraph !== null
+      && localGraph.revision === snapshot.revision
+      && localGraph.anchor_node_id === selectedId
+      && localGraph.depth === depth;
+    if (viewMode !== "local" && snapshot.nodes.some((node) => node.node_id === selectedId)) {
+      setGraphLoading(false);
+      return undefined;
+    }
+    if (alreadyMatches) {
+      setGraphLoading(false);
+      return undefined;
+    }
 
-  const data = useMemo(() => {
-    if (!catalog) return null;
-    return {
-      nodes: catalog.nodes,
-      edges: globalEdges ?? [],
+    const gate = neighborhoodGateRef.current;
+    const { generation, signal } = gate.begin();
+
+    setGraphLoading(true);
+    const limit = snapshot.scope === "full" ? 5000 : DEFAULT_INITIAL_LOAD_BUDGET.localNodeLimit;
+    const edgeLimit = snapshot.scope === "full" ? 20000 : DEFAULT_INITIAL_LOAD_BUDGET.localEdgeLimit;
+
+    void client.graphNeighborhood(selectedId, {
+      depth,
+      direction: "both",
+      limit,
+      edgeLimit,
+      expectedRevision: snapshot.revision,
+      signal,
+    }).then((neighborhood) => {
+      if (!gate.isCurrent(generation, signal)) return;
+      if (neighborhood.revision !== snapshot.revision) {
+        setError("图谱刚刚发生更新，正在重新载入一致快照…");
+        void loadGraph(selectedId);
+        return;
+      }
+      setLocalGraph(neighborhood);
+      setSnapshot((current) => {
+        if (!current || current.revision !== neighborhood.revision) return current;
+        return mergeNeighborhoodIntoSnapshot(current, neighborhood);
+      });
+      setGraphLoading(false);
+    }).catch((caught: unknown) => {
+      if (!gate.isCurrent(generation, signal) || isAbortError(caught)) {
+        return;
+      }
+      setGraphLoading(false);
+      if (isGraphRevisionChanged(caught)) {
+        setError("图谱刚刚发生更新，正在重新载入一致快照…");
+        void loadGraph(selectedId);
+      } else {
+        setError(caught instanceof Error ? caught.message : "无法加载图谱数据");
+      }
+    });
+
+    return () => {
+      gate.cancel();
     };
-  }, [catalog, globalEdges]);
+  }, [client, depth, loadGraph, localGraph, selectedId, snapshot?.revision, snapshot?.scope, viewMode]);
+
+  const catalog = useMemo<GraphCatalog | null>(() => (
+    snapshot
+      ? {
+          revision: snapshot.revision,
+          nodes: snapshot.nodes,
+          groups: snapshot.groups,
+          meta: snapshot.meta,
+        }
+      : null
+  ), [snapshot]);
 
   const activeLocalGraph = viewMode === "local"
+    && localGraph?.revision === snapshot?.revision
     && localGraph?.anchor_node_id === selectedId
     && localGraph.depth === depth
     ? localGraph
@@ -640,14 +953,16 @@ export function GraphPage() {
     if (selectedId) ids.add(selectedId);
     return ids;
   }, [activeLocalGraph, selectedId, viewMode]);
+
   const relatedEdgeIds = useMemo(() => new Set(
     viewMode === "local" ? (activeLocalGraph?.edges ?? []).map((edge) => edge.edge_id) : [],
   ), [activeLocalGraph, viewMode]);
 
   const highlightedNodes = useMemo(() => {
     const ids = new Set(searchResultIds);
-    return (catalog?.nodes ?? []).filter((node) => ids.has(node.node_id));
-  }, [catalog, searchResultIds]);
+    return (snapshot?.nodes ?? []).filter((node) => ids.has(node.node_id));
+  }, [snapshot, searchResultIds]);
+
   const highlightedIds = useMemo(
     () => new Set(highlightedNodes.map((node) => node.node_id)),
     [highlightedNodes],
@@ -655,14 +970,14 @@ export function GraphPage() {
 
   const groupFilter = useMemo(() => {
     if (preferences.filters.groupId === "all") return null;
-    const group = catalog?.groups.find(
+    const group = snapshot?.groups.find(
       (item) => item.group_id === preferences.filters.groupId,
     );
     return group?.node_ids?.length ? new Set(group.node_ids) : new Set<string>();
-  }, [catalog, preferences.filters.groupId]);
+  }, [snapshot, preferences.filters.groupId]);
 
   const visibleNodes = useMemo<GraphVisualizationNode[]>(() => (
-    (data?.nodes ?? []).filter((node) => (
+    (snapshot?.nodes ?? []).filter((node) => (
       (!groupFilter || groupFilter.has(node.node_id))
       && (preferences.filters.sourceId === "all" || node.source_ids.includes(preferences.filters.sourceId))
       && (preferences.filters.tag === "all" || node.tags.includes(preferences.filters.tag))
@@ -670,23 +985,26 @@ export function GraphPage() {
       && node.ref_count >= preferences.filters.minRefCount
     ))
   ), [
-    data,
+    snapshot,
     groupFilter,
     preferences.filters.minNodeWeight,
     preferences.filters.minRefCount,
     preferences.filters.sourceId,
     preferences.filters.tag,
   ]);
+
   const visibleIds = useMemo(
     () => new Set(visibleNodes.map((node) => node.node_id)),
     [visibleNodes],
   );
+
   const activeRelationTypes = useMemo(
-    () => [...new Set((data?.edges ?? []).map((edge) => edge.relation))].sort(),
-    [data],
+    () => [...new Set((snapshot?.edges ?? []).map((edge) => edge.relation))].sort(),
+    [snapshot],
   );
+
   const visibleEdges = useMemo(() => (
-    (data?.edges ?? []).filter((edge) => (
+    (snapshot?.edges ?? []).filter((edge) => (
       visibleIds.has(edge.source_node_id)
       && visibleIds.has(edge.target_node_id)
       && edge.weight >= preferences.filters.minEdgeWeight
@@ -696,17 +1014,55 @@ export function GraphPage() {
       )
     ))
   ), [
-    data,
+    snapshot,
     preferences.filters.minEdgeWeight,
     preferences.filters.relation,
     visibleIds,
   ]);
-  const positionedNodes = useMemo(
-    () => computeInitialLayout(visibleNodes, preferences.appearance.nodeScale),
-    [preferences.appearance.nodeScale, visibleNodes],
+
+  const maxRefCount = useMemo(
+    () => maxNodeRefCount(snapshot?.nodes ?? [], 1),
+    [snapshot],
   );
-  const selected = catalog?.nodes.find((node) => node.node_id === selectedId) ?? null;
-  const selectedEdge = visibleEdges.find((edge) => edge.edge_id === selectedEdgeId) ?? null;
+
+  const lodProjection = useMemo(() => projectGraphForLod({
+    lodLevel,
+    dataScope: snapshot?.scope ?? "bounded",
+    meta: snapshot?.meta ?? null,
+    nodes: visibleNodes,
+    edges: visibleEdges,
+    groups: snapshot?.groups ?? [],
+    selectedId,
+    highlightedIds,
+    relatedNodeIds,
+    neighborhood: activeLocalGraph ?? snapshot?.neighborhood ?? null,
+    maxRefCount,
+  }), [
+    activeLocalGraph,
+    highlightedIds,
+    lodLevel,
+    maxRefCount,
+    relatedNodeIds,
+    selectedId,
+    snapshot,
+    visibleEdges,
+    visibleNodes,
+  ]);
+
+  const positionedNodes = useMemo(
+    () => computeInitialLayout(lodProjection.nodes, preferences.appearance.nodeScale),
+    [lodProjection.nodes, preferences.appearance.nodeScale],
+  );
+
+  const selected = useMemo(
+    () => (snapshot?.nodes ?? []).find((node) => node.node_id === selectedId) ?? null,
+    [selectedId, snapshot],
+  );
+  const selectedEdge = useMemo(
+    () => lodProjection.edges.find((edge) => edge.edge_id === selectedEdgeId) ?? null,
+    [lodProjection.edges, selectedEdgeId],
+  );
+
   const relatedRelationEdges = useMemo(() => (
     selectedEdge ? [selectedEdge] : []
   ), [selectedEdge]);
@@ -716,27 +1072,40 @@ export function GraphPage() {
   const selectedRelationEdgeIds = useMemo(() => new Set(
     relatedRelationEdges.map((edge) => edge.edge_id),
   ), [relatedRelationEdges]);
-  const selectedEdges = visibleEdges.filter((edge) => (
-    edge.source_node_id === selectedId || edge.target_node_id === selectedId
-  ));
+  const selectedEdges = useMemo(
+    () => visibleEdges.filter((edge) => (
+      edge.source_node_id === selectedId || edge.target_node_id === selectedId
+    )),
+    [selectedId, visibleEdges],
+  );
   const nodesById = useMemo(
     () => new Map<string, GraphNode>(
-      (catalog?.nodes ?? []).map((node) => [node.node_id, node]),
+      (snapshot?.nodes ?? []).map((node) => [node.node_id, node]),
     ),
-    [catalog],
+    [snapshot],
   );
-  const maxRefCount = Math.max(1, ...(catalog?.nodes ?? []).map((node) => node.ref_count));
-  const nodeKinds = useMemo(() => new Map(
-    positionedNodes.map((node) => [
-      node.node_id,
-      isCoreNode(node, maxRefCount) ? "core" as const : "concept" as const,
-    ]),
-  ), [maxRefCount, positionedNodes]);
+
+  const nodeKinds = useMemo(() => {
+    if (lodProjection.nodeKindsOverride) return lodProjection.nodeKindsOverride;
+    return new Map<string, GraphNodeKind>(
+      positionedNodes.map((node) => [
+        node.node_id,
+        isCoreGraphNode(node, maxRefCount) ? "core" : "concept",
+      ]),
+    );
+  }, [lodProjection.nodeKindsOverride, maxRefCount, positionedNodes]);
+
+  const effectiveContextMode = lodProjection.effectiveLod === "community"
+    ? "global"
+    : selectedEdge
+      ? "local"
+      : viewMode;
+
   const nodeStyles = useMemo(() => new Map(
-    visibleNodes.map((node) => {
+    lodProjection.nodes.map((node) => {
       const highlighted = highlightedIds.has(node.node_id);
-      const isSelected = viewMode === "local" && node.node_id === selectedId;
-      const isRelated = viewMode === "local" && relatedNodeIds.has(node.node_id);
+      const isSelected = effectiveContextMode === "local" && node.node_id === selectedId;
+      const isRelated = effectiveContextMode === "local" && relatedNodeIds.has(node.node_id);
       const isSelectedRelationEndpoint = selectedEdge !== null && (
         node.node_id === selectedEdge.source_node_id || node.node_id === selectedEdge.target_node_id
       );
@@ -747,20 +1116,20 @@ export function GraphPage() {
           : isRelationNode
             ? preferences.appearance.colors.relatedNode
             : preferences.appearance.colors.unrelatedNode
-        : viewMode === "global"
-        ? preferences.appearance.colors.globalNode
-        : isSelected
-          ? preferences.appearance.colors.selectedNode
-          : isRelated
-            ? preferences.appearance.colors.relatedNode
-            : preferences.appearance.colors.unrelatedNode;
+        : effectiveContextMode === "global"
+          ? preferences.appearance.colors.globalNode
+          : isSelected
+            ? preferences.appearance.colors.selectedNode
+            : isRelated
+              ? preferences.appearance.colors.relatedNode
+              : preferences.appearance.colors.unrelatedNode;
       const alpha = selectedEdge
         ? isSelectedRelationEndpoint || isRelationNode || highlighted
           ? 1
           : preferences.appearance.unrelatedOpacity
-        : viewMode === "global" || isSelected || isRelated || highlighted
-        ? 1
-        : preferences.appearance.unrelatedOpacity;
+        : effectiveContextMode === "global" || isSelected || isRelated || highlighted
+          ? 1
+          : preferences.appearance.unrelatedOpacity;
       return [
         node.node_id,
         resolveSemanticNodeVisualStyle(
@@ -772,15 +1141,16 @@ export function GraphPage() {
       ];
     }),
   ), [
+    effectiveContextMode,
     highlightedIds,
+    lodProjection.nodes,
     preferences.appearance,
     relatedNodeIds,
     selectedEdge,
     selectedId,
     selectedRelationNodeIds,
-    visibleNodes,
-    viewMode,
   ]);
+
   const contextEdges = useMemo(() => (
     viewMode === "local" && activeLocalGraph
       ? activeLocalGraph.edges.filter((edge) => (
@@ -788,11 +1158,12 @@ export function GraphPage() {
       ))
       : visibleEdges
   ), [activeLocalGraph, viewMode, visibleEdges, visibleIds]);
+
   const selectedPaths = useMemo(
     () => buildReadableRelationPaths(selectedId, contextEdges, nodesById, 24),
     [contextEdges, nodesById, selectedId],
   );
-  const selectedIsCore = selected ? isCoreNode(selected, maxRefCount) : false;
+  const selectedIsCore = selected ? isCoreGraphNode(selected, maxRefCount) : false;
   const sceneHighlightedIds = useMemo(() => (
     selectedEdge
       ? new Set([...highlightedIds, ...selectedRelationNodeIds])
@@ -801,19 +1172,21 @@ export function GraphPage() {
 
   const graphScene = useMemo<GraphRenderScene>(() => ({
     nodes: positionedNodes,
-    edges: visibleEdges,
-    selectedId: selectedEdge ? null : selectedId,
+    edges: lodProjection.edges,
+    selectedId: selectedEdge || lodProjection.effectiveLod === "community" ? null : selectedId,
     selectedEdgeId,
     highlightedIds: sceneHighlightedIds,
     relatedNodeIds: selectedEdge ? selectedRelationNodeIds : relatedNodeIds,
     relatedEdgeIds: selectedEdge ? selectedRelationEdgeIds : relatedEdgeIds,
-    contextMode: selectedEdge ? "local" : viewMode,
+    contextMode: effectiveContextMode,
     nodeKinds,
     nodeStyles,
     appearance: preferences.appearance,
     performance: preferences.performance,
   }), [
-    sceneHighlightedIds,
+    effectiveContextMode,
+    lodProjection.edges,
+    lodProjection.effectiveLod,
     nodeKinds,
     nodeStyles,
     positionedNodes,
@@ -821,32 +1194,60 @@ export function GraphPage() {
     preferences.performance,
     relatedEdgeIds,
     relatedNodeIds,
+    sceneHighlightedIds,
     selectedEdge,
     selectedEdgeId,
     selectedId,
     selectedRelationEdgeIds,
     selectedRelationNodeIds,
-    visibleEdges,
-    viewMode,
   ]);
+
+  const topologySignature = useMemo(
+    () => makeTopologySignature(lodProjection.nodes, lodProjection.edges),
+    [lodProjection.edges, lodProjection.nodes],
+  );
+
   const layoutKey = useMemo(() => id + "|" + makeLayoutCacheKey(
-    catalog?.revision ?? "empty",
-    "global",
-    null,
-    0,
+    snapshot?.revision ?? "empty",
+    viewMode,
+    viewMode === "local" ? selectedId : null,
+    viewMode === "local" ? depth : 0,
     preferences.force,
     preferences.appearance.nodeScale,
+    topologySignature,
   ), [
-    id, catalog?.revision,
+    depth,
+    id,
     preferences.appearance.nodeScale,
     preferences.force,
+    selectedId,
+    snapshot?.revision,
+    topologySignature,
+    viewMode,
   ]);
 
   const selectNode = (nodeId: string) => {
+    const communityGroupId = extractCommunityGroupId(nodeId);
+    if (communityGroupId) {
+      setSelectedEdgeId(null);
+      setPreferences((current) => ({
+        ...current,
+        filters: { ...current.filters, groupId: communityGroupId },
+      }));
+      setLodLevel("standard");
+      const group = snapshot?.groups.find((item) => item.group_id === communityGroupId);
+      const firstMember = group?.node_ids?.[0];
+      if (firstMember) {
+        setSelectedId(firstMember);
+      }
+      return true;
+    }
+
     if (nodeId !== selectedId && detailsDirty && !window.confirm("放弃尚未保存的摘要修改并切换节点？")) return false;
     setSelectedId(nodeId);
     setSelectedEdgeId(null);
     setPanelMode("details");
+    setLodLevel("local_detail");
     setPreferences((current) => ({
       ...current,
       view: { ...current.view, mode: "local" },
@@ -867,6 +1268,27 @@ export function GraphPage() {
       ...current,
       view: { ...current.view, mode: "global" },
     }));
+    if (snapshot?.scope === "bounded") {
+      setLodLevel(snapshot.groups.length > 0 ? "community" : "core");
+    } else {
+      setLodLevel("local_detail");
+    }
+  };
+
+  const handleLodChange = (nextLod: GraphLodLevel) => {
+    setSelectedEdgeId(null);
+    setLodLevel(nextLod);
+    if (nextLod === "community" || nextLod === "core") {
+      setPreferences((current) => ({
+        ...current,
+        view: { ...current.view, mode: "global" },
+      }));
+    } else if (nextLod === "local_detail") {
+      setPreferences((current) => ({
+        ...current,
+        view: { ...current.view, mode: "local" },
+      }));
+    }
   };
 
   const toggleFullscreen = async () => {
@@ -885,13 +1307,22 @@ export function GraphPage() {
     }
   };
 
+  const progressText = loadProgress
+    ? `${loadProgress.stage === "nodes" ? "节点" : loadProgress.stage === "edges" ? "关系" : "图谱"} ${loadProgress.completed}/${Math.max(1, loadProgress.total)}`
+    : null;
+
   return (
-    <section className="graph-page page-stack">
+    <section
+      className="graph-page page-stack"
+      data-graph-scope={snapshot?.scope ?? "loading"}
+      data-graph-lod={lodProjection.effectiveLod}
+      data-graph-truncated={lodProjection.truncated ? "true" : "false"}
+    >
       <PageIntro
         title="知识图谱"
         actions={
           <>
-            <GraphNodeSearch query={preferences.filters.query} revision={catalog?.revision}
+            <GraphNodeSearch query={preferences.filters.query} revision={snapshot?.revision}
               onQueryChange={(query) => setPreferences((current) => ({ ...current, filters: { ...current.filters, query } }))}
               onResults={setSearchResultIds} onSelect={(nodeId) => {
                 if (!selectNode(nodeId)) return;
@@ -901,25 +1332,25 @@ export function GraphPage() {
                 setFocusRequest((current) => current + 1);
               }} />
             <div className="graph-page-actions">
-            <RefreshButton className="button button--secondary" iconSize={16} busy={loading} onClick={() => {
-              if (detailsDirty && !window.confirm("放弃尚未保存的摘要修改并刷新图谱？")) return;
-              setDetailsDirty(false);
-              void manualRefresh(async () => {
-                if (!(await loadGraph())) throw new Error("无法加载图谱");
-              });
-            }} disabled={loading}>
-              刷新图谱
-            </RefreshButton>
-            {!portable && <button
-              className="button button--primary"
-              type="button"
-              onClick={() => void summarizeGroups()}
-              disabled={summarySubmitting}
-              title="根据当前图谱重新生成节点群摘要"
-            >
-              <Network className={summarySubmitting ? "spin" : ""} size={16} />
-              {summarySubmitting ? "正在提交" : "总结节点群"}
-            </button>}
+              <RefreshButton className="button button--secondary" iconSize={16} busy={loading} onClick={() => {
+                if (detailsDirty && !window.confirm("放弃尚未保存的摘要修改并刷新图谱？")) return;
+                setDetailsDirty(false);
+                void manualRefresh(async () => {
+                  if (!(await loadGraph())) throw new Error("无法加载图谱");
+                });
+              }} disabled={loading}>
+                刷新图谱
+              </RefreshButton>
+              {!portable && <button
+                className="button button--primary"
+                type="button"
+                onClick={() => void summarizeGroups()}
+                disabled={summarySubmitting}
+                title="根据当前图谱重新生成节点群摘要"
+              >
+                <Network className={summarySubmitting ? "spin" : ""} size={16} />
+                {summarySubmitting ? "正在提交" : "总结节点群"}
+              </button>}
             </div>
           </>
         }
@@ -931,7 +1362,7 @@ export function GraphPage() {
         className={`graph-layout graph-layout--studio ${preferences.appearance.canvasPreset === "obsidian" ? "is-theme-dark" : "is-theme-light"} ${isFullscreen ? "is-fullscreen-mode" : ""}`}
       >
         <section className={`graph-canvas card ${preferences.appearance.canvasPreset === "obsidian" ? "is-obsidian" : ""}`}>
-          {loading ? <LoadingState label="正在加载一致图谱快照…" /> : null}
+          {loading ? <LoadingState label="正在按需加载图谱快照…" /> : null}
           {!loading ? (
             <GraphViewport
               key={preferences.performance.mode}
@@ -949,7 +1380,22 @@ export function GraphPage() {
               forceSettings={preferences.force}
               focusRequest={focusRequest}
               fallbackRef={fallbackRef}
-              fallback={<SvgGraphFallback scene={graphScene} onSelect={selectNode} onSelectEdge={selectEdge} controlsRef={fallbackRef} focusRequest={focusRequest} />}
+              fallback={
+                <SvgGraphFallback
+                  scene={graphScene}
+                  forceSettings={preferences.force}
+                  layoutKey={layoutKey}
+                  onSelect={selectNode}
+                  onSelectEdge={selectEdge}
+                  onLayoutStatus={setLayoutStatus}
+                  onSwitchToGpu={() => setPreferences((current) => ({
+                    ...current,
+                    performance: { ...current.performance, mode: "high" },
+                  }))}
+                  controlsRef={fallbackRef}
+                  focusRequest={focusRequest}
+                />
+              }
             />
           ) : null}
           <div className="graph-fullscreen-toolbar" aria-label="图谱全屏工具">
@@ -958,7 +1404,7 @@ export function GraphPage() {
               type="button"
               onClick={returnToGlobal}
               aria-pressed={viewMode === "global"}
-              title="显示全部知识节点和关系"
+              title={snapshot?.scope === "bounded" ? "切换到总览视图（按需子图，可显式加载全图）" : "显示全部知识节点和关系"}
             >
               <Globe2 size={16} />
               <span>回归全局</span>
@@ -975,6 +1421,79 @@ export function GraphPage() {
               <span>{isFullscreen ? "退出全屏" : "全屏图谱"}</span>
             </button>
           </div>
+
+          {!loading && snapshot ? (
+            <div className="graph-lod-bar" aria-label="图谱层级与按需加载状态">
+              <div className="graph-lod-bar__levels" role="group" aria-label="图谱层级切换">
+                <Layers size={13} aria-hidden="true" />
+                {LOD_ORDER.map((level) => (
+                  <button
+                    key={level}
+                    type="button"
+                    className={lodLevel === level ? "is-active" : ""}
+                    aria-pressed={lodLevel === level}
+                    onClick={() => handleLodChange(level)}
+                  >
+                    {LOD_LABELS[level]}
+                  </button>
+                ))}
+              </div>
+              <div className="graph-lod-bar__status" role="status">
+                <span className={`graph-lod-pill ${lodProjection.truncated ? "is-partial" : "is-complete"}`}>
+                  {lodProjection.truncated ? "按需截断" : "完整视图"}
+                </span>
+                <span
+                  className="graph-lod-bar__counts"
+                  title={[
+                    snapshot.anchorOrigin === "bounded_seed" ? "默认锚点取自有界种子页，不扫描全图" : null,
+                    ...lodProjection.truncationReasons,
+                  ].filter(Boolean).join("；")}
+                >
+                  {`已载入 ${snapshot.nodes.length}/${snapshot.meta.node_count} 节点 · ${snapshot.edges.length}/${snapshot.meta.edge_count} 关系`}
+                  {lodProjection.nodes.length !== snapshot.nodes.length
+                    ? `（当前显示 ${lodProjection.nodes.length}）`
+                    : ""}
+                </span>
+                {lodProjection.fallbackNotice ? (
+                  <span className="graph-lod-bar__hint">{lodProjection.fallbackNotice}</span>
+                ) : null}
+              </div>
+              <div className="graph-lod-bar__actions">
+                {expanding ? (
+                  <button
+                    type="button"
+                    className="graph-lod-action is-cancel"
+                    onClick={cancelActiveLoad}
+                  >
+                    <XCircle size={13} />
+                    <span>{progressText ? `取消 (${progressText})` : "取消加载"}</span>
+                  </button>
+                ) : snapshot.scope === "bounded" ? (
+                  <>
+                    <button
+                      type="button"
+                      className="graph-lod-action"
+                      onClick={() => void loadMorePages()}
+                      title="按分页预算增量加载更多节点和关系"
+                    >
+                      <PlusCircle size={13} />
+                      <span>加载更多</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="graph-lod-action is-primary"
+                      onClick={() => void loadFullGraph()}
+                      title="显式下载并展示当前知识库的全部节点与关系"
+                    >
+                      <Download size={13} />
+                      <span>加载完整图谱</span>
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          ) : null}
+
           <button className="graph-settings-button graph-fullscreen-button" type="button" aria-label="图谱设置"
             aria-pressed={panelMode === "controls"} onClick={() => {
               if (panelMode === "details" && detailsDirty && !window.confirm("放弃尚未保存的摘要修改并打开设置？")) return;
@@ -1024,10 +1543,13 @@ export function GraphPage() {
             activeRelationTypes={activeRelationTypes}
             highlightedNodes={highlightedNodes}
             sourceLabels={sourceLabels}
+            onEnsureSourceLabels={ensureSourceLabels}
+            sourceLabelsLoading={sourceLabelsLoading}
+            sourceLabelsHasMore={sourceLabelsHasMore}
             rendererBackend={rendererBackend}
             layoutStatus={layoutStatus}
             fps={fps}
-            loading={loading || graphLoading}
+            loading={loading || graphLoading || expanding}
             onSelect={selectNode}
             onReheat={() => viewportRef.current?.reheat()}
             fullscreen={isFullscreen}

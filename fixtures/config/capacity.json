@@ -1,0 +1,20 @@
+{
+  "_note": "Transparent capacity-model assumptions. Override via --capacity-config; these are estimates, not measured results.",
+  "qdrant_vector_overhead_factor": 1.20,
+  "qdrant_payload_bytes_per_vector": 256,
+  "qdrant_payload_overhead_factor": 1.50,
+  "qdrant_id_tracker_bytes_per_vector": 52,
+  "pg_relation_index_overhead_factor": 1.35,
+  "node_row_bytes": 256,
+  "edge_row_bytes": 128,
+  "chunk_meta_row_bytes": 128,
+  "doc_meta_row_bytes": 256,
+  "vector_meta_row_bytes": 128,
+  "backup_copies": 1.0,
+  "temp_fraction_of_persistent": 0.10,
+  "temp_min_gb": 0.5,
+  "safety_disk_gb": 2.0,
+  "memory_reserve_gb": 2.0,
+  "batch_working_multiplier": 3.0,
+  "cold_mmap_cache_fraction_of_vectors": 0.05
+}

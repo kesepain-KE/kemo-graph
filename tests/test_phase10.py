@@ -487,7 +487,7 @@ class GraphOrganizerTests(unittest.TestCase):
                 rag.close()
             self.assertEqual(
                 [(row["chunk_id"], row["node_id"]) for row in links],
-                [("c1", "n2"), ("c1", "n3"), ("c2", "n2")],
+                [("c1", "n2"), ("c2", "n2")],  # Beta has no evidence in c1.
             )
 
 

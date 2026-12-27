@@ -1,15 +1,17 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 import numpy as np
 from provider.embedding import EmbeddingResult
 from provider.rerank import rerank
 from core.observability import query_step, step_status
+from core.rag import repository
 from core.rag.errors import RAGQueryError
 from core.rag.models import PreparedQuery, _Candidate
+from core.storage.contracts.repository import Pin
 from core.rag.fusion import _candidate_context_content, _chunk_family_id, _collapse_candidates_by_family, _merge_candidates, _rag_result_item
 from core.common import elapsed_ms as _elapsed_ms
 from core.rag.lexical import _planned_lexical_match_score
@@ -17,14 +19,19 @@ from core.rag.validation import _validate_prepared_query, _validate_score_multip
 from core.documents.query_planner import filter_semantic_drift
 from core.documents import plan_query
 
+CandidateWeights = Callable[[set[str]], Mapping[str, float]]
+
+
 def query(
     self,
     query: str,
     *,
     top_k: int | None = None,
     threshold: float | None = None,
-    score_multipliers: Mapping[str, float] | None = None,
+    score_multipliers: Mapping[str, float] | CandidateWeights | None = None,
     prepared_query: PreparedQuery | None = None,
+    pin: Pin | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """执行完整 RAG 查询并返回 API 约定的结构化结果。"""
 
@@ -46,11 +53,37 @@ def query(
         raise RAGQueryError("threshold 必须是数字")
     if not 0.0 <= float(effective_threshold) <= 1.0:
         raise RAGQueryError("threshold 必须在 0 到 1 之间")
-    if self.index.count == 0:
+    factory = self._factory
+    if factory is None and self.index.count == 0:
         return {"query": query, "results": []}
 
-    prepared = prepared_query or self.prepare_query(query)
+    prepared = self.prepare_query(query) if prepared_query is None else prepared_query
     _validate_prepared_query(query, prepared)
+    candidate_pool_limit = max(
+        effective_top_k,
+        self.settings.query_planning.candidate_pool_size,
+    )
+    search_limit = max(effective_top_k * 3, candidate_pool_limit)
+    recall = None
+    if factory is None:
+        candidates = _sqlite_candidates(self, prepared, search_limit)
+    else:
+        recall = repository.recall(factory, self.settings, prepared, search_limit,
+                                   pin=pin, deadline=deadline)
+        candidates = recall.candidates
+
+    result = _finish_query(
+        self, query, prepared, candidates, recall,
+        candidate_pool_limit=candidate_pool_limit, effective_top_k=effective_top_k,
+        effective_threshold=effective_threshold, allow_rescue=threshold is None,
+        score_multipliers=score_multipliers,
+    )
+    if recall is not None:
+        repository.verify_query(factory, recall.pin, deadline, (recall.space,) if recall.space else ())
+    return result
+
+
+def _sqlite_candidates(self, prepared: PreparedQuery, search_limit: int) -> list[_Candidate]:
     query_embedding = prepared.embedding
     query_vectors = query_embedding.vectors
     database_vector_space = self._database_vector_space_id()
@@ -62,15 +95,10 @@ def query(
             "查询向量空间与 FAISS 索引不一致："
             f"查询={query_embedding.vector_space_id}，索引={database_vector_space}"
         )
-    candidate_pool_limit = max(
-        effective_top_k,
-        self.settings.query_planning.candidate_pool_size,
-    )
-    search_limit = max(effective_top_k * 3, candidate_pool_limit)
     step_status("vector", "running")
     raw_hits = self.index.search(
         query_vectors,
-        search_limit,
+        search_limit, expected_space=database_vector_space,
     )
     candidates = self._load_candidates(
         raw_hits,
@@ -91,8 +119,19 @@ def query(
     step_status("lexical", "completed")
     if lexical_candidates:
         candidates = _merge_candidates(candidates, lexical_candidates)
+    return candidates
+
+
+def _finish_query(
+    self, query: str, prepared: PreparedQuery, candidates: list[_Candidate],
+    recall: repository.Recall | None, *, candidate_pool_limit: int, effective_top_k: int,
+    effective_threshold: float, allow_rescue: bool,
+    score_multipliers: Mapping[str, float] | CandidateWeights | None,
+) -> dict[str, Any]:
     if not candidates:
         return {"query": query, "results": []}
+    if callable(score_multipliers):
+        score_multipliers = score_multipliers({candidate.chunk_id for candidate in candidates})
     if score_multipliers:
         _validate_score_multipliers(score_multipliers)
         candidates = sorted(
@@ -104,12 +143,11 @@ def query(
                 )
                 for candidate in candidates
             ),
-            key=lambda candidate: candidate.faiss_score,
-            reverse=True,
+            key=lambda candidate: (-candidate.faiss_score, candidate.chunk_id),
         )
 
     step_status("chunks", "running")
-    hierarchy = self._load_chunk_hierarchy(candidates)
+    hierarchy = recall.hierarchy if recall is not None else self._load_chunk_hierarchy(candidates)
     candidates = _collapse_candidates_by_family(
         candidates,
         hierarchy,
@@ -130,56 +168,14 @@ def query(
         _candidate_context_content(candidate, hierarchy)
         for candidate in candidates
     ]
-    step_status("rerank", "running")
-    rerank_started_at = time.perf_counter()
-    if self._reranker is None:
-        try:
-            ranked = rerank(
-                query,
-                documents,
-                rerank_limit,
-                settings=self.settings,
-                cache_path=self.paths.rerank_cache,
-                document_ids=[candidate.chunk_id for candidate in candidates],
-            )
-        except Exception:
-            self._log_event(
-                "rerank_request",
-                (
-                    f"model={self.settings.models.rerank}, "
-                    f"candidates={len(documents)}, status=failed"
-                ),
-                _elapsed_ms(rerank_started_at),
-                level="ERROR",
-            )
-            raise
-    else:
-        ranked = self._reranker(query, documents, rerank_limit)
-    self._log_event(
-        "rerank_request",
-        f"model={self.settings.models.rerank}, candidates={len(documents)}",
-        _elapsed_ms(rerank_started_at),
-    )
-    step_status("rerank", "completed")
-    source_paths = self._load_source_paths(
+    ranked = _rerank(self, query, documents, [c.chunk_id for c in candidates], rerank_limit, recall)
+    source_paths = recall.paths if recall is not None else self._load_source_paths(
         {candidate.source_id for candidate in candidates}
     )
     results: list[dict[str, Any]] = []
     rescue_candidates: list[tuple[_Candidate, float]] = []
-    seen_indexes: set[int] = set()
     seen_families: set[str] = set()
-    for candidate_index, score in ranked:
-        if (
-            not isinstance(candidate_index, int)
-            or candidate_index in seen_indexes
-            or not 0 <= candidate_index < len(candidates)
-        ):
-            raise RAGQueryError("rerank 返回了无效或重复的文档索引")
-        if not isinstance(score, (int, float, np.integer, np.floating)):
-            raise RAGQueryError("rerank 返回了非数值分数")
-        if not np.isfinite(score):
-            raise RAGQueryError("rerank 返回了 NaN 或 Infinity")
-        seen_indexes.add(candidate_index)
+    for candidate_index, score in _validated_ranks(ranked, len(candidates)):
         candidate = candidates[candidate_index]
         effective_score = max(
             float(score),
@@ -203,7 +199,7 @@ def query(
             break
     if (
         not results
-        and threshold is None
+        and allow_rescue
         and len(prepared.plan.variants) > 1
         and self.settings.query_planning.low_confidence_rescue_count > 0
     ):
@@ -225,6 +221,66 @@ def query(
             ):
                 break
     return {"query": query, "results": results}
+
+
+def _rerank(self, query: str, documents: list[str], ids: list[str], rerank_limit: int,
+            recall: repository.Recall | None) -> list[tuple[int, float]]:
+    step_status("rerank", "running")
+    rerank_started_at = time.perf_counter()
+
+    def request():
+        if self._reranker is not None:
+            return self._reranker(query, documents, rerank_limit)
+        try:
+            if recall is not None:
+                return rerank(query, documents, rerank_limit, settings=self.settings,
+                              document_ids=ids, use_file_cache=False)
+            return rerank(query, documents, rerank_limit, settings=self.settings,
+                          document_ids=ids, cache_path=self.paths.rerank_cache)
+        except Exception:
+            self._log_event(
+                "rerank_request",
+                (
+                    f"model={self.settings.models.rerank}, "
+                    f"candidates={len(documents)}, status=failed"
+                ),
+                _elapsed_ms(rerank_started_at),
+                level="ERROR",
+            )
+            raise
+
+    if recall is None:
+        ranked = request()
+    else:
+        ranked = repository.cached_rerank(
+            self._factory, recall.pin, self.settings.models.rerank, query, rerank_limit,
+            ids, documents, lambda: list(_validated_ranks(request(), len(ids))),
+        )
+    self._log_event(
+        "rerank_request",
+        f"model={self.settings.models.rerank}, candidates={len(documents)}",
+        _elapsed_ms(rerank_started_at),
+    )
+    step_status("rerank", "completed")
+    return ranked
+
+
+def _validated_ranks(ranked, count):
+    seen_indexes: set[int] = set()
+    for candidate_index, score in ranked:
+        if (
+            not isinstance(candidate_index, int)
+            or candidate_index in seen_indexes
+            or not 0 <= candidate_index < count
+        ):
+            raise RAGQueryError("rerank 返回了无效或重复的文档索引")
+        if not isinstance(score, (int, float, np.integer, np.floating)):
+            raise RAGQueryError("rerank 返回了非数值分数")
+        if not np.isfinite(score):
+            raise RAGQueryError("rerank 返回了 NaN 或 Infinity")
+        seen_indexes.add(candidate_index)
+        yield candidate_index, score
+
 
 def prepare_query(self, query: str) -> PreparedQuery:
     """规划查询并一次批量向量化，供 chunk、实体和群组索引共同使用。"""

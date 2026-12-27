@@ -1,5 +1,6 @@
 from __future__ import annotations
 from core.common import now_iso as _now_iso
+from core.maintenance.control import Control, JobProgress
 import json
 import queue
 import threading
@@ -52,6 +53,7 @@ class MaintenanceJobManager:
         self._updater_factory = updater_factory or ApplicationUpdater
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._requests: dict[str, tuple[str, dict[str, Any]]] = {}
+        self._rebuilds: dict[str, Control] = {}
         self._thread: threading.Thread | None = None
         self._guard = threading.RLock()
         self._stop_event = threading.Event()
@@ -75,6 +77,8 @@ class MaintenanceJobManager:
             if thread is None:
                 return
             self._stop_event.set()
+            for control in self._rebuilds.values():
+                control.cancel.set()
             self._queue.put(None)
         thread.join(timeout=5)
         with self._guard:
@@ -106,9 +110,20 @@ class MaintenanceJobManager:
             connection.close()
         with self._guard:
             self._requests[job_id] = (normalized, dict(options))
+            if normalized in {"rebuild_knowledge_base", "rebuild_all"}:
+                self._rebuilds[job_id] = Control.start(self.settings, threading.Event())
         self._queue.put(job_id)
         self._prune_history()
         return self.get(job_id)
+
+    def cancel_rebuild(self, job_id: str) -> bool:
+        """请求协作取消，返回值仅表示已发出请求，不代表已停止。"""
+        with self._guard:
+            control = self._rebuilds.get(job_id)
+            if control is None:
+                return False
+            control.cancel.set()
+            return True
 
     def list(
         self, *, limit: int | None = None, status: str | None = None,
@@ -129,7 +144,11 @@ class MaintenanceJobManager:
                 self._fail(job_id, "任务执行参数已丢失")
                 continue
             kind, options = request
-            self._run(job_id, kind, options)
+            try:
+                self._run(job_id, kind, options)
+            finally:
+                with self._guard:
+                    self._rebuilds.pop(job_id, None)
 
     def _run(self, job_id: str, kind: str, options: dict[str, Any]) -> None:
         self._set_running(job_id)
@@ -144,8 +163,13 @@ class MaintenanceJobManager:
                     force=bool(options.get("force", False)),
                 )
             else:
+                with self._guard:
+                    control = self._rebuilds.get(job_id)
+                if control:
+                    control.check()
                 service = self._service_factory()
-                result = self._run_service_job(service, kind, options, progress)
+                callback = JobProgress(control, progress) if control else progress
+                result = self._run_service_job(service, kind, options, callback)
             self._complete(job_id, result)
         except Exception as exc:
             self._fail(job_id, str(exc) or type(exc).__name__)

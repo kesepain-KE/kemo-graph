@@ -61,7 +61,7 @@ def sync_external_sources(
     mutated = False
 
     with ingestor._write_lock:
-        existing = _load_existing(service.paths)
+        existing = _load_existing(service.paths, normalized)
         actions: list[tuple[str, dict[str, Any], Any]] = []
         for record in normalized:
             row = existing.get(record["source_uri"])
@@ -112,8 +112,8 @@ def sync_external_sources(
                 ingestor.file_map.upsert(record["source_uri"], relative_path)
                 record["relative_path"] = relative_path
 
-            if any(action != "metadata" for action, _, _ in file_actions):
-                ingestor.scan_sources()
+            if file_backups:
+                ingestor.scan_sources(paths=list(file_backups))
 
             for action, record, row in file_actions:
                 if action == "metadata":
@@ -145,7 +145,8 @@ def sync_external_sources(
                 file_map_path.unlink(missing_ok=True)
             else:
                 _write_bytes_atomic(file_map_path, file_map_backup)
-            ingestor.scan_sources()
+            if file_backups:
+                ingestor.scan_sources(paths=list(file_backups))
             raise
 
         for _, record, row in delete_actions:
@@ -420,13 +421,20 @@ def _classify(record: dict[str, Any], row: Any | None) -> str:
     )
     return "metadata" if metadata_changed else "unchanged"
 
-def _load_existing(paths: Any) -> dict[str, Any]:
+def _load_existing(paths: Any, records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     connection = connect_sources(paths)
     try:
-        rows = connection.execute(
-            "SELECT * FROM sources WHERE source_uri IS NOT NULL"
-        ).fetchall()
-        return {str(row["source_uri"]): row for row in rows}
+        existing = {}
+        for record in records:
+            uri = record["source_uri"]
+            row = connection.execute("""
+                SELECT source_id, relative_path, source_updated_at, source_revision,
+                       content_hash, exists_status, source_type, source_metadata_json,
+                       external_content_hash FROM sources WHERE source_uri = ?
+            """, (uri,)).fetchone()
+            if row is not None:
+                existing[uri] = row
+        return existing
     finally:
         connection.close()
 

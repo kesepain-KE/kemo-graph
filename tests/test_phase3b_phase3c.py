@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -335,13 +336,31 @@ class HybridEngineTests(unittest.TestCase):
                 rag_engine=rag_engine,
             )
 
-            result = engine.query(
-                "知识图谱",
-                graph_depth=1,
-                rag_top_k=2,
-                rag_threshold=0.0,
-            )
+            events = []
+            original_load = rag_engine._load_candidates
+            original_lexical = rag_engine._load_lexical_candidates
+            original_anchors = engine._candidate_anchors
+            original_hierarchy = rag_engine._load_chunk_hierarchy
 
+            def record(name, fn):
+                def call(*args, **kwargs):
+                    events.append(name)
+                    return fn(*args, **kwargs)
+                return call
+
+            with (
+                patch.object(engine, "get_anchored_chunk_ids", side_effect=AssertionError("全量锚定")),
+                patch.object(rag_engine, "_load_candidates", record("vector", original_load)),
+                patch.object(rag_engine, "_load_lexical_candidates", record("lexical", original_lexical)),
+                patch.object(engine, "_candidate_anchors", side_effect=record("join", original_anchors)) as join,
+                patch.object(rag_engine, "_load_chunk_hierarchy", record("hierarchy", original_hierarchy)),
+            ):
+                result = engine.query(
+                    "知识图谱", graph_depth=1, rag_top_k=2, rag_threshold=0.0,
+                )
+            self.assertEqual(events, ["vector", "lexical", "join", "hierarchy"])
+            join.assert_called_once_with({"chunk-plain", "chunk-anchor"}, {"node-kg"})
+            self.assertEqual(original_anchors({"chunk-plain"}, {"node-kg"}), {})
             self.assertEqual(engine.get_anchored_chunk_ids({"node-kg"}), {"chunk-anchor"})
             self.assertEqual(rerank_document_orders[0][0], "anchored document")
             self.assertEqual(result["graph"]["hit_nodes"][0]["node_id"], "node-kg")
@@ -464,8 +483,9 @@ def _insert_hybrid_fixture(paths, settings: AppConfig) -> None:
             )
         rag_connection.execute(
             """
-            INSERT INTO chunk_nodes (chunk_id, node_id)
-            VALUES ('chunk-anchor', 'node-kg')
+            INSERT INTO chunk_nodes (chunk_id, node_id, evidence_type, weight,
+                                     char_start, char_end, evidence_text)
+            VALUES ('chunk-anchor', 'node-kg', 'direct', 1.0, 0, 8, 'anchored')
             """
         )
         rag_connection.commit()

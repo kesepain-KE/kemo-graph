@@ -16,6 +16,7 @@ from core.documents.errors import IngestError
 from core.documents import DocumentImportError, DocumentImportPathError, DocumentTooLargeError, UnsupportedDocumentFormatError
 from core.documents.errors import DocumentContentConflictError, DocumentImportConflictError, DocumentIngestError
 from core.service import KnowledgeBaseNotInitializedError, KnowledgeBaseProcessingError
+from core.service.errors import KnowledgeBaseClosedError, map_storage_error
 from core.observability import DailyTSVLogger
 from core.maintenance import JobNotFoundError
 from core.documents.library import LibraryNameConflictError
@@ -54,6 +55,7 @@ def install_exception_handlers(app: FastAPI) -> None:
     for exception_type in (
         KnowledgeBaseNotInitializedError,
         KnowledgeBaseProcessingError,
+        KnowledgeBaseClosedError,
         DocumentNotFoundError,
         GraphNodeNotFoundError,
         GraphRevisionChangedError,
@@ -106,6 +108,15 @@ async def _application_error_handler(request: Request, exc: Exception) -> JSONRe
         return JSONResponse(
             status_code=403,
             content=error_payload("FILE_ACCESS_DENIED", "没有权限操作该文件或目录，请检查访问权限。"),
+        )
+    mapped = map_storage_error(exc)
+    if mapped is not None:
+        code, message = mapped
+        status = 404 if code == "NOT_FOUND" else 409
+        _log_api_error(request, status, code, exc)
+        return JSONResponse(
+            status_code=status,
+            content=error_payload(code, message),
         )
     if isinstance(exc, SearchCacheCleanupError):
         _log_api_error(request, 503, "SEARCH_CACHE_CLEANUP_FAILED", exc)
@@ -201,6 +212,12 @@ async def _application_error_handler(request: Request, exc: Exception) -> JSONRe
         return JSONResponse(
             status_code=409,
             content=error_payload("PROCESSING", str(exc)),
+        )
+    if isinstance(exc, KnowledgeBaseClosedError):
+        _log_api_error(request, 503, "NOT_INITIALIZED", exc)
+        return JSONResponse(
+            status_code=503,
+            content=error_payload("NOT_INITIALIZED", str(exc)),
         )
     if isinstance(
         exc,

@@ -51,6 +51,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
   const hostRef = useRef<HTMLDivElement>(null);
   const rendererRef = useRef<GraphRenderer | null>(null);
   const layoutRef = useRef<LayoutController | null>(null);
+  const appliedSceneRef = useRef<GraphRenderScene | null>(null);
   const sceneRef = useRef(scene);
   const layoutKeyRef = useRef(layoutKey);
   const forceSettingsRef = useRef(forceSettings);
@@ -104,7 +105,8 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         (layoutStatus) => onLayoutStatusRef.current?.(layoutStatus),
       );
       layoutRef.current = layout;
-      await renderer.mount(host, sceneRef.current, {
+      const mountedScene = sceneRef.current;
+      await renderer.mount(host, mountedScene, {
         onSelect: (nodeId) => onSelectRef.current(nodeId),
         onSelectEdge: (edgeId) => onSelectEdgeRef.current(edgeId),
         onNodeDragStart: (nodeId, x, y) => layout.pin(nodeId, x, y),
@@ -116,7 +118,11 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         renderer.destroy();
         return;
       }
-      renderer.update(sceneRef.current);
+      appliedSceneRef.current = mountedScene;
+      if (sceneRef.current !== mountedScene) {
+        renderer.update(sceneRef.current);
+        appliedSceneRef.current = sceneRef.current;
+      }
       setStatus("ready");
       onBackendChangeRef.current?.(renderer.backend);
     })()
@@ -124,6 +130,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
         renderer?.destroy();
         layoutRef.current?.destroy();
         layoutRef.current = null;
+        appliedSceneRef.current = null;
         if (disposed) {
           return;
         }
@@ -134,6 +141,7 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
       });
     return () => {
       disposed = true;
+      appliedSceneRef.current = null;
       renderer?.destroy();
       layoutRef.current?.destroy();
       layoutRef.current = null;
@@ -142,7 +150,10 @@ export const GraphViewport = forwardRef<GraphViewportHandle, GraphViewportProps>
   }, [scene.performance.mode]);
 
   useEffect(() => {
-    if (status === "ready") rendererRef.current?.update(scene);
+    if (status !== "ready" || !rendererRef.current) return;
+    if (appliedSceneRef.current === scene) return;
+    rendererRef.current.update(scene);
+    appliedSceneRef.current = scene;
   }, [scene, status]);
 
   useEffect(() => {

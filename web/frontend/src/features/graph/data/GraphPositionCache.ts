@@ -12,6 +12,34 @@ type LayoutRecord = {
   updatedAt: number;
 };
 
+export function makeTopologySignature(
+  nodes: ReadonlyArray<{ node_id: string; ref_count: number }>,
+  edges: ReadonlyArray<{ edge_id: string; weight: number }>,
+): string {
+  let h1 = 2166136261;
+  let h2 = 33554467;
+  const mix = (value: string) => {
+    for (let index = 0; index < value.length; index += 1) {
+      const code = value.charCodeAt(index);
+      h1 ^= code;
+      h1 = Math.imul(h1, 16777619);
+      h2 ^= code + index;
+      h2 = Math.imul(h2, 2246822519);
+    }
+  };
+  mix(`n:${nodes.length}`);
+  for (const node of nodes) {
+    mix(node.node_id);
+    h1 = Math.imul(h1 ^ node.ref_count, 16777619);
+  }
+  mix(`e:${edges.length}`);
+  for (const edge of edges) {
+    mix(edge.edge_id);
+    h2 = Math.imul(h2 ^ Math.round(edge.weight * 1000), 2246822519);
+  }
+  return `${nodes.length}:${edges.length}:${(h1 >>> 0).toString(16)}-${(h2 >>> 0).toString(16)}`;
+}
+
 export function makeLayoutCacheKey(
   revision: string,
   mode: "global" | "local",
@@ -19,6 +47,7 @@ export function makeLayoutCacheKey(
   depth: number,
   settings: ForceSettings,
   nodeScale = 1,
+  topologySignature?: string,
 ): string {
   const parameters = [
     settings.centerStrength,
@@ -29,7 +58,9 @@ export function makeLayoutCacheKey(
     settings.alphaDecay,
     settings.stableEnergy,
   ].join(",");
-  return ["unbounded-v2", revision, mode, anchorId ?? "-", depth, nodeScale, parameters].join("|");
+  const parts = ["unbounded-v2", revision, mode, anchorId ?? "-", depth, nodeScale, parameters];
+  if (topologySignature) parts.push(topologySignature);
+  return parts.join("|");
 }
 
 export async function readLayoutPositions(

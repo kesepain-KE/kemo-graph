@@ -5,9 +5,11 @@ import hashlib
 import os
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_serializer, model_validator
+
+from core.settings.errors import ConfigLoadError
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +22,11 @@ class EntityExtractionConfig(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
+    candidate_l1: int = Field(default=20, ge=1, le=900)
+    candidate_l2: int = Field(default=100, ge=1, le=900)
+    candidate_l3: int = Field(default=50, ge=0, le=900)
+    candidate_l4: int = Field(default=100, ge=1, le=900)
+    legacy_scan_limit: int = Field(default=4096, ge=1, le=65536)
     method: str = "llm"
     max_entities: int = Field(default=10, ge=1)
 
@@ -85,6 +92,11 @@ class VectorSearchConfig(BaseModel):
     community_weight: float = Field(default=0.6, ge=0.0, le=2.0)
     entity_top_k: int = Field(default=5, ge=1, le=100)
     community_top_k: int = Field(default=3, ge=1, le=100)
+    flat_cache_bytes: int = Field(default=256 * 1024 * 1024, ge=0)
+    flat_batch_size: int = Field(default=512, ge=1, le=8192)
+    flat_delta_entries: int = Field(default=10000, ge=1)
+    flat_delta_ratio: float = Field(default=0.1, gt=0)
+    flat_tombstone_ratio: float = Field(default=0.1, gt=0)
 
 
 class QueryPlanningConfig(BaseModel):
@@ -115,6 +127,48 @@ class QueryPlanningConfig(BaseModel):
         if self.max_total_queries < 1:
             raise ValueError("max_total_queries 必须大于等于 1")
         return self
+
+
+class TraversalBudget(BaseModel):
+    start_nodes: int = Field(default=8, ge=1)
+    max_depth: int = Field(default=2, ge=1, le=10)
+    per_node: int = Field(default=20, ge=1)
+    max_nodes: int = Field(default=200, ge=1)
+    max_edges: int = Field(default=500, ge=1)
+    max_paths: int = Field(default=30, ge=1)
+    context_tokens: int = Field(default=8000, ge=1)
+
+
+class GraphTraversalConfig(BaseModel):
+    profile: Literal["fast", "standard", "deep"] = "standard"
+    fast: TraversalBudget = TraversalBudget(
+        start_nodes=3, max_depth=1, per_node=10, max_nodes=50,
+        max_edges=100, max_paths=10, context_tokens=2000,
+    )
+    standard: TraversalBudget = TraversalBudget()
+    deep: TraversalBudget = TraversalBudget(
+        start_nodes=16, max_depth=4, per_node=50, max_nodes=1000,
+        max_edges=3000, max_paths=100, context_tokens=32000,
+    )
+
+    @field_validator("fast", "deep", mode="before")
+    @classmethod
+    def merge_profile(cls, value: Any, info: Any) -> Any:
+        if isinstance(value, dict):
+            return {**cls.model_fields[info.field_name].default.model_dump(), **value}
+        return value
+
+    @property
+    def budget(self) -> TraversalBudget:
+        return getattr(self, self.profile)
+
+
+class FederationConfig(BaseModel):
+    route_limit: int | None = Field(default=None, ge=1)
+    max_workers: int = Field(default=4, ge=1, le=64)
+    provider_concurrency: int = Field(default=4, ge=1, le=64)
+    embedding_concurrency: int = Field(default=2, ge=1, le=64)
+    store_timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
 
 
 class PortableStoreConfig(BaseModel):
@@ -151,6 +205,32 @@ class WebConfig(BaseModel):
     port: int = Field(default=8000, ge=1, le=65535)
 
 
+class StorageConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    backend: Literal["sqlite", "postgresql"] = "sqlite"
+    pool_size: int = Field(default=4, ge=1)
+    timeout_seconds: int = Field(default=15, ge=1)
+
+
+class MaintenanceConfig(BaseModel):
+    """Lite 维护预算；不改变普通检索和入库的默认值。"""
+
+    batch_documents: int = Field(default=32, ge=1, le=1024)
+    reserve_disk_mib: int = Field(default=512, ge=0)
+    reserve_memory_mib: int = Field(default=256, ge=0)
+    vector_capacity: int = Field(default=3_000_000, ge=1)
+    connection_limit: int = Field(default=16, ge=1)
+    timeout_seconds: int = Field(default=86400, ge=1)
+    period_timeouts: dict[str, int] = Field(default_factory=lambda: {
+        "realtime": 60, "hourly": 900, "daily": 7200, "weekly": 14400,
+        "monthly": 28800, "quarterly": 43200, "yearly": 86400,
+    })
+    backup_max_age_hours: int = Field(default=36, ge=1)
+    vector_space_id: str | None = Field(default=None, min_length=1)
+    model_revision: str = Field(default="default", min_length=1)
+
+
 class AppConfig(BaseModel):
     """config/config.yaml 的权威配置模型。"""
 
@@ -158,7 +238,10 @@ class AppConfig(BaseModel):
 
     max_query_depth: int = Field(default=5, ge=1, le=10)
     default_confidence: float = Field(default=0.7, ge=0.0, le=1.0)
-    max_documents: int = Field(default=1000, ge=1, le=100000)
+    max_documents: int = Field(default=250_000, ge=1)
+    scan_warn_ratio: float = Field(default=0.8, gt=0, le=1)
+    scan_hash_block_bytes: int = Field(default=1024 * 1024, ge=4096, le=16 * 1024 * 1024)
+    scan_max_hash_bytes: int | None = Field(default=None, ge=1)
     web_node_load_depth: int = Field(default=2, ge=1, le=5)
     web_node_label_threshold: int = Field(default=3, ge=1, le=100)
     summary_trigger_file_count: int = Field(default=5, ge=1, le=1000)
@@ -188,13 +271,18 @@ class AppConfig(BaseModel):
     graph_extract_chunk_size: int = Field(default=12000, ge=2000, le=100000)
     graph_extract_concurrency: int = Field(default=3, ge=1, le=8)
     graph_path_limit: int = Field(default=50, ge=1, le=500)
+    graph_traversal: GraphTraversalConfig = Field(default_factory=GraphTraversalConfig)
+    federation: FederationConfig = Field(default_factory=FederationConfig)
+    hybrid_timeout_seconds: float = Field(default=120, gt=0, allow_inf_nan=False)
     graph_organize_similarity: float = Field(default=0.86, ge=0.5, le=1.0)
+    maintenance: MaintenanceConfig = Field(default_factory=MaintenanceConfig)
     maintenance_job_history_limit: int = Field(default=100, ge=10, le=1000)
     log_dir: str = "log"
     log_level: str = "INFO"
     data_dir: str = "data"
     external_dir: str = "external/markdown"
     web: WebConfig = Field(default_factory=WebConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
     kemo: KemoConfig = Field(default_factory=KemoConfig)
     models: ModelSelectionConfig = Field(default_factory=ModelSelectionConfig)
     vector_search: VectorSearchConfig = Field(default_factory=VectorSearchConfig)
@@ -213,7 +301,21 @@ class AppConfig(BaseModel):
 
         if not isinstance(value, dict):
             return value
-        return _migrate_legacy_provider_config(value)
+        migrated = _migrate_legacy_provider_config(value)
+        if "storage" in migrated:
+            # loader 会逐项回退 ValidationError；存储选择必须整体失败。
+            try:
+                migrated["storage"] = StorageConfig.model_validate(migrated["storage"])
+            except ValidationError:
+                raise ConfigLoadError("storage 配置无效，拒绝回退 SQLite") from None
+        return migrated
+
+    @model_serializer(mode="wrap")
+    def serialize_settings(self, handler):
+        result = handler(self)
+        if self.storage == StorageConfig():
+            result.pop("storage", None)
+        return result
 
     @field_validator("summary_trigger_time")
     @classmethod

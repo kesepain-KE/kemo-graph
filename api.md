@@ -899,6 +899,14 @@ DELETE /api/v1/documents?confirm=delete-all&directory=研究资料
 
 ## 6. 图谱节点与关系 API
 
+### 时序事实（当前实例）
+
+- `POST /api/v1/facts`：指定已有的 `kind`（node/edge）、`subject_id`（节点或边 ID）、`source_id` 和下述时序参数。也可在原 `POST /nodes` 或 `POST /relations` 请求中增加 `temporal` 对象原子写入。详情 `sources[].fact` 是该绑定最后记录的版本，不保证已生效；来源创建、更新时间独立展示。
+- 时序参数示例：`{"valid_from":"2026-01-01T00:00:00Z","valid_until":null,"confidence":0.8,"last_verified_at":null,"status":"current"}`。只有起点必填；时间带时区，精度最多微秒，输出 UTC。可传 `supersedes` 指定同源、同节点或同起点同谓词的已标时前版 ID；系统填写 `recorded_at` 和前版 `superseded_by`。多目标关系不自动互斥。
+- `GET /api/v1/facts`：默认 `mode=current`，仅 current 且现在落入 [valid_from, valid_until)；空结束无限，未知起点不参与。指定 `mode=at&at=2026-01-01T00:00:00Z` 查当时有效的 current/historical；`mode=changes&since=...&until=...` 查半开区间内生效、结束和状态变更事件；`mode=history` 查全部版本（含未标时绑定、争议和失效）。均可按 kind、subject_id、source_id 过滤；limit 默认 50，范围 1–1000，offset 默认 0；返回 items、has_more。查询限定仍有来源绑定的事实。
+- `PATCH /api/v1/facts/{fact_id}`：如 `{"status":"disputed"}`。current 可转 disputed、invalid 或到期后 historical，disputed 可恢复 current 或转 invalid，historical 只可转 invalid，invalid 终态。若指定了后继或已被覆盖，不得再恢复旧版。
+- `POST /api/v1/facts/archive-expired`：仅归档到期 current，不删除历史，不执行正式遗忘。
+
 ### 6.1 获取节点详情
 
 ```http

@@ -5,8 +5,45 @@ from api.errors import success_response
 from api.schemas import APIResponse, NodeCreateRequest, NodeSummaryUpdateRequest, RelationCreateRequest
 
 from api.routes.dependencies import Service
+from api.schemas.graph import FactCreateRequest, FactStatusRequest
 
 router = APIRouter()
+
+@router.post("/facts", response_model=APIResponse)
+def create_fact(payload: FactCreateRequest, service: Service) -> dict:
+    return success_response(service.facts.record(**payload.model_dump()))
+
+
+@router.get("/facts", response_model=APIResponse)
+def query_facts(
+    service: Service,
+    mode: Literal["current", "at", "changes", "history"] = "current",
+    at: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    kind: Literal["node", "edge"] | None = None,
+    subject_id: str | None = None,
+    source_id: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 50,
+    offset: Annotated[int, Query(ge=0, lt=2**63)] = 0,
+) -> dict:
+    return success_response(service.facts.query(
+        mode=mode, at=at, since=since, until=until, kind=kind,
+        subject_id=subject_id, source_id=source_id, limit=limit, offset=offset,
+    ))
+
+
+@router.patch("/facts/{fact_id}", response_model=APIResponse)
+def change_fact_status(fact_id: int, payload: FactStatusRequest, service: Service) -> dict:
+    if not 0 < fact_id < 2**63:
+        raise ValueError("无效的事实版本")
+    return success_response(service.facts.change_status(fact_id, payload.status))
+
+
+@router.post("/facts/archive-expired", response_model=APIResponse)
+def archive_expired_facts(service: Service) -> dict:
+    return success_response(service.facts.archive_expired())
+
 
 @router.post("/nodes", response_model=APIResponse)
 def create_node(payload: NodeCreateRequest, service: Service) -> dict:

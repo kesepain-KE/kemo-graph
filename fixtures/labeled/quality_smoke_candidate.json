@@ -1,0 +1,10 @@
+{
+  "format_version": "kemo-bench-quality-v1",
+  "system": "synthetic-candidate",
+  "rankings": [
+    {"query_id": "q1", "results": ["d1", "d2"]},
+    {"query_id": "q2", "results": ["d5", "d4"]},
+    {"query_id": "q3", "results": ["d7"]},
+    {"query_id": "q4", "results": ["d9", "d10", "d11"]}
+  ]
+}

@@ -1,6 +1,8 @@
 from __future__ import annotations
+from core.documents.evidence import Sections
+from core.graph.evidence import record_tool_mentions
 from provider.engine import chat_with_tools, chat_structured, supports_structured_output
-from core.documents.errors import GraphExtractionError
+from core.documents.errors import DocumentContentConflictError, GraphExtractionError
 import json
 import math
 import sqlite3
@@ -9,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from uuid import uuid4
 from core.storage import connect_graph
+from core.storage.contracts.repository import StorageError
 from core.graph import DraftEntity, GraphDraft
 from core.graph.draft import merge_graph_drafts, split_markdown_for_graph, validate_graph_draft
 from core.documents.errors import IngestError
@@ -81,44 +84,54 @@ def _validate_graph_draft_budget(
             f"实际收到 {len(draft.relations)} 条"
         )
 
-def _update_graph_for_source(self, record: _SourceRecord, text: str) -> None:
+def require_structured(self) -> bool:
+    """整批选择抽取方式；未知能力按不支持结构化输出处理。"""
+    if self._factory is not None:
+        from core.ingest.graph_repository import validate_factory
+
+        try:
+            validate_factory(self._factory, self.settings)
+        except IngestError as exc:
+            if not hasattr(self._factory, "read_only"):
+                raise IngestError(f"仅扫描端口的构建链路尚未迁移：{exc}") from exc
+            raise
     mode = self.settings.graph_build_mode
-    if mode == "tools":
-        self._extract_graph_with_tools(record, text)
-        return
-    if mode == "structured":
-        self._extract_graph_structured(record, text)
-        return
+    if mode != "auto":
+        return mode == "structured"
     try:
-        structured_supported = supports_structured_output(
-            settings=self.settings
-        )
+        return supports_structured_output(settings=self.settings)
     except Exception as exc:
-        structured_supported = False
+        if self._factory is not None and isinstance(exc, (StorageError, DocumentContentConflictError)):
+            raise
         self._log_event(
             "graph_capability_fallback",
             f"model={self.settings.models.llm}, error={type(exc).__name__}",
             level="WARNING",
         )
-    if structured_supported:
+        return False
+
+
+def _update_graph_for_source(self, record: _SourceRecord, text: str) -> None:
+    if require_structured(self):
         self._extract_graph_structured(record, text)
     else:
         self._extract_graph_with_tools(record, text)
 
-def _extract_graph_with_tools(self, record: _SourceRecord, text: str) -> None:
-    """使用工具调用循环构建图谱，全部工具写入共享文档事务。"""
 
-    from core.graph import get_graph_tool_schemas
-
-    # 工具模式以前把整篇文档作为一次请求发送，长文档容易超出网关上下文
-    # 或让模型在一次循环中遗漏后半段。沿用结构化模式的 Markdown 语义分段，
-    # 但仍在同一个 SQLite 事务中逐段调用工具，保证整篇文档的替换具备原子性。
+def _extract_graph_with_tools(self, record: _SourceRecord, text: str, *, track_progress: bool = False) -> None:
+    """两条存储路径共用分段、预算和模型循环；Factory 只在模型结束后提交。"""
     effective_chunk_size = self.settings.effective_graph_extract_chunk_size()
     max_entities, max_relations = _graph_extraction_budget(
         self.settings.graph_extract_granularity
     )
     sections = split_markdown_for_graph(text, effective_chunk_size)
-    base_system_prompt = self._build_graph_system_prompt(record)
+    stage = None
+    if self._factory is not None:
+        from core.ingest.graph_tools_repository import StagedGraph
+        stage = StagedGraph(self._factory, record, self.settings, self._log_event)
+        base_system_prompt = stage.system_prompt(self.graph_prompt_path, max_entities, max_relations)
+    else:
+        base_system_prompt = self._build_graph_system_prompt(record)
     section_prompts = [
         _build_graph_section_prompt(
             base_system_prompt,
@@ -129,14 +142,35 @@ def _extract_graph_with_tools(self, record: _SourceRecord, text: str) -> None:
         )
         for index in range(len(sections))
     ]
-    connection = connect_graph(self.paths)
     orphan_node_ids: set[str] = set()
-    new_node_ids: set[str] = set()
     started_at = time.perf_counter()
     self._log_event(
         "graph_build_start",
         f"path={record.relative_path}, source_id={record.source_id}",
     )
+    if stage is not None:
+        if sections:
+            _run_graph_tools(self, record, sections, section_prompts, max_entities, max_relations,
+                             stage.handlers(), stage.schemas(), orphan_node_ids)
+        if track_progress:
+            try:
+                self._advance_build_step(record.source_id, "graph", "persist", "提交图谱事务")
+            except IngestError:
+                # 进度端口以 IngestError 表示来源丢失或换版，不能把它写成模型失败。
+                stage.check_source()
+                raise
+        count = stage.persist(progress_changed=track_progress)
+        if track_progress:
+            self._advance_build_step(record.source_id, "graph", "link", "同步来源关联")
+        self._log_event(
+            "graph_build_done",
+            f"path={record.relative_path}, source_id={record.source_id}, mode=tools, nodes={count}",
+            _elapsed_ms(started_at),
+        )
+        return
+
+    from core.graph import get_graph_tool_schemas
+    connection = connect_graph(self.paths)
     try:
         connection.execute("BEGIN IMMEDIATE")
         old_node_ids = {
@@ -161,6 +195,9 @@ def _extract_graph_with_tools(self, record: _SourceRecord, text: str) -> None:
         connection.execute(
             "DELETE FROM edge_sources WHERE source_id = ?", (record.source_id,)
         )
+        connection.execute(
+            "DELETE FROM entity_mentions WHERE source_id = ?", (record.source_id,)
+        )
         _recalculate_edges(connection, old_edge_ids)
         orphan_node_ids.update(_recalculate_nodes(connection, old_node_ids))
 
@@ -170,144 +207,9 @@ def _extract_graph_with_tools(self, record: _SourceRecord, text: str) -> None:
                 source_id=record.source_id,
                 content_hash=record.content_hash,
             )
-            registrations_by_name = {str(tool["name"]): tool for tool in registrations}
-            schemas = get_graph_tool_schemas()
-            finish_called = False
-            section_counts = {"entities": 0, "relations": 0}
-
-            def tool_handler(tool_name: str, args: dict[str, Any]) -> Any:
-                nonlocal finish_called
-                tool_started_at = time.perf_counter()
-                if tool_name == "finish":
-                    finish_called = True
-                    self._log_event(
-                        "graph_tool_call",
-                        f"{record.relative_path}: finish",
-                        _elapsed_ms(tool_started_at),
-                    )
-                    return {"finished": True}
-
-                tool_args = dict(args)
-                if (
-                    tool_name == "add_entity"
-                    and section_counts["entities"] >= max_entities
-                ):
-                    raise GraphExtractionError(
-                        f"budget_exhausted: 当前分段已达到实体预算 {max_entities}；"
-                        "请复用已有节点、把细节写入 summary，然后调用 finish"
-                    )
-                if tool_name == "add_relation":
-                    relation_limit = max_relations
-                    if self.settings.graph_extract_granularity == "large":
-                        try:
-                            evidence_weight = float(tool_args.get("evidence_weight", 0.0))
-                        except (TypeError, ValueError):
-                            evidence_weight = 0.0
-                        if evidence_weight < _LARGE_RELATION_MIN_WEIGHT:
-                            self._log_event(
-                                "graph_tool_call",
-                                (
-                                    "add_relation: relation_evidence_too_weak; "
-                                    f"required={_LARGE_RELATION_MIN_WEIGHT:.2f}"
-                                ),
-                                _elapsed_ms(tool_started_at),
-                                level="WARNING",
-                            )
-                            # Return a structured, recoverable tool result.  The
-                            # gateway can show the error to the LLM and continue
-                            # toward finish; one weak edge must not roll back the
-                            # otherwise valid nodes from this source.
-                            return {
-                                "ok": False,
-                                "error": (
-                                    "relation_evidence_too_weak: 粗粒度关系需要直接证据，"
-                                    f"evidence_weight 必须不低于 {_LARGE_RELATION_MIN_WEIGHT:.2f}"
-                                ),
-                            }
-                        relation_limit = _large_relation_limit(
-                            section_counts["entities"],
-                            max_relations,
-                        )
-                    if section_counts["relations"] >= relation_limit:
-                        raise GraphExtractionError(
-                            f"budget_exhausted: 当前分段已达到关系预算 {relation_limit}；"
-                            "不要继续添加共现或传递关系，请调用 finish"
-                        )
-
-                registration = registrations_by_name.get(tool_name)
-                if registration is None:
-                    raise GraphExtractionError(f"Unknown tool: {tool_name}")
-                result = registration["handler"](tool_args)
-                if not result.get("ok"):
-                    error = str(result.get("error") or "工具执行失败")
-                    self._log_event(
-                        "graph_tool_call",
-                        f"{tool_name}: {error}",
-                        _elapsed_ms(tool_started_at),
-                        level="WARNING",
-                    )
-                    raise GraphExtractionError(error)
-
-                data = result.get("data")
-                if (
-                    tool_name == "delete_entity"
-                    and isinstance(data, dict)
-                    and data.get("deleted")
-                ):
-                    orphan_node_ids.add(str(tool_args["node_id"]))
-
-                if tool_name == "add_entity":
-                    section_counts["entities"] += 1
-                elif tool_name == "add_relation":
-                    section_counts["relations"] += 1
-
-                self._log_event(
-                    "graph_tool_call",
-                    f"{record.relative_path}: {tool_name}",
-                    _elapsed_ms(tool_started_at),
-                )
-                return data
-
-            for section_index, section in enumerate(sections):
-                llm_started_at = time.perf_counter()
-                finish_called = False
-                section_counts["entities"] = 0
-                section_counts["relations"] = 0
-                try:
-                    chat_with_tools(
-                        system=section_prompts[section_index],
-                        user=section,
-                        tools=schemas,
-                        tool_handler=tool_handler,
-                        settings=self.settings,
-                        max_iterations=self.settings.graph_tool_max_iterations,
-                        # Graph extraction uses the Kemo model's parallel tool
-                        # contract.  The handler still applies each returned
-                        # call in order so budget checks and SQLite writes
-                        # remain deterministic within the transaction.
-                        parallel_tool_calls=True,
-                    )
-                except Exception:
-                    self._log_event(
-                        "llm_request",
-                        (
-                            f"purpose=graph_build, model={self.settings.models.llm}, "
-                            f"section={section_index + 1}/{len(sections)}, "
-                            "status=failed"
-                        ),
-                        _elapsed_ms(llm_started_at),
-                        level="ERROR",
-                    )
-                    raise
-                self._log_event(
-                    "llm_request",
-                    (
-                        f"purpose=graph_build, model={self.settings.models.llm}, "
-                        f"section={section_index + 1}/{len(sections)}, "
-                        f"finish={finish_called}"
-                    ),
-                    _elapsed_ms(llm_started_at),
-                )
+            handlers = {str(tool["name"]): tool["handler"] for tool in registrations}
+            _run_graph_tools(self, record, sections, section_prompts, max_entities, max_relations,
+                             handlers, get_graph_tool_schemas(), orphan_node_ids)
 
         self._advance_build_step(record.source_id, "graph", "persist", "提交图谱事务")
         new_node_ids = {
@@ -324,6 +226,7 @@ def _extract_graph_with_tools(self, record: _SourceRecord, text: str) -> None:
                 (record.source_id,),
             ).fetchall()
         }
+        record_tool_mentions(connection, record.source_id, record.content_hash, text)
         _recalculate_edges(connection, new_edge_ids)
         orphan_node_ids.update(
             _recalculate_nodes(connection, old_node_ids | new_node_ids)
@@ -361,7 +264,167 @@ def _extract_graph_with_tools(self, record: _SourceRecord, text: str) -> None:
         _elapsed_ms(started_at),
     )
 
-def _extract_graph_structured(self, record: _SourceRecord, text: str) -> None:
+
+def _run_graph_tools(self, record, sections, section_prompts, max_entities, max_relations,
+                     handlers, schemas, orphan_node_ids):
+    finish_called = False
+    section_counts = {"entities": 0, "relations": 0}
+
+    def tool_handler(tool_name: str, args: dict[str, Any]) -> Any:
+        nonlocal finish_called
+        tool_started_at = time.perf_counter()
+        if tool_name == "finish":
+            finish_called = True
+            self._log_event(
+                "graph_tool_call",
+                f"{record.relative_path}: finish",
+                _elapsed_ms(tool_started_at),
+            )
+            return {"finished": True}
+
+        tool_args = dict(args)
+        if (
+            tool_name == "add_entity"
+            and section_counts["entities"] >= max_entities
+        ):
+            raise GraphExtractionError(
+                f"budget_exhausted: 当前分段已达到实体预算 {max_entities}；"
+                "请复用已有节点、把细节写入 summary，然后调用 finish"
+            )
+        if tool_name == "add_relation":
+            relation_limit = max_relations
+            if self.settings.graph_extract_granularity == "large":
+                try:
+                    evidence_weight = float(tool_args.get("evidence_weight", 0.0))
+                except (TypeError, ValueError):
+                    evidence_weight = 0.0
+                if evidence_weight < _LARGE_RELATION_MIN_WEIGHT:
+                    self._log_event(
+                        "graph_tool_call",
+                        (
+                            "add_relation: relation_evidence_too_weak; "
+                            f"required={_LARGE_RELATION_MIN_WEIGHT:.2f}"
+                        ),
+                        _elapsed_ms(tool_started_at),
+                        level="WARNING",
+                    )
+                    # Return a structured, recoverable tool result.  The
+                    # gateway can show the error to the LLM and continue
+                    # toward finish; one weak edge must not roll back the
+                    # otherwise valid nodes from this source.
+                    return {
+                        "ok": False,
+                        "error": (
+                            "relation_evidence_too_weak: 粗粒度关系需要直接证据，"
+                            f"evidence_weight 必须不低于 {_LARGE_RELATION_MIN_WEIGHT:.2f}"
+                        ),
+                    }
+                relation_limit = _large_relation_limit(
+                    section_counts["entities"],
+                    max_relations,
+                )
+            if section_counts["relations"] >= relation_limit:
+                raise GraphExtractionError(
+                    f"budget_exhausted: 当前分段已达到关系预算 {relation_limit}；"
+                    "不要继续添加共现或传递关系，请调用 finish"
+                )
+
+        handler = handlers.get(tool_name)
+        if handler is None:
+            raise GraphExtractionError(f"Unknown tool: {tool_name}")
+        result = handler(tool_args)
+        if not result.get("ok"):
+            error = str(result.get("error") or "工具执行失败")
+            self._log_event(
+                "graph_tool_call",
+                f"{tool_name}: {error}",
+                _elapsed_ms(tool_started_at),
+                level="WARNING",
+            )
+            raise GraphExtractionError(error)
+
+        data = result.get("data")
+        if (
+            self._factory is None
+            and tool_name == "delete_entity"
+            and isinstance(data, dict)
+            and data.get("deleted")
+        ):
+            orphan_node_ids.add(str(tool_args["node_id"]))
+
+        if tool_name == "add_entity":
+            section_counts["entities"] += 1
+        elif tool_name == "add_relation":
+            section_counts["relations"] += 1
+
+        self._log_event(
+            "graph_tool_call",
+            f"{record.relative_path}: {tool_name}",
+            _elapsed_ms(tool_started_at),
+        )
+        return data
+
+    # provider 会将 handler 异常编码为模型可见的错误，然后继续请求。
+    # Factory 不能因此丢失原异常，更不能发布失败前已经暂存的部分结果。
+    failure = None
+
+    def guarded_handler(tool_name, args):
+        nonlocal failure
+        if failure is not None:
+            raise failure
+        try:
+            return tool_handler(tool_name, args)
+        except Exception as exc:
+            failure = exc
+            raise
+
+    for section_index, section in enumerate(sections):
+        llm_started_at = time.perf_counter()
+        finish_called = False
+        section_counts["entities"] = 0
+        section_counts["relations"] = 0
+        try:
+            chat_with_tools(
+                system=section_prompts[section_index],
+                user=section,
+                tools=schemas,
+                tool_handler=guarded_handler if self._factory is not None else tool_handler,
+                settings=self.settings,
+                max_iterations=self.settings.graph_tool_max_iterations,
+                # Graph extraction uses the Kemo model's parallel tool
+                # contract.  The handler still applies each returned
+                # call in order so budget checks and graph changes
+                # remain deterministic.
+                parallel_tool_calls=True,
+            )
+            if failure is not None:
+                raise failure
+        except Exception as exc:
+            self._log_event(
+                "llm_request",
+                (
+                    f"purpose=graph_build, model={self.settings.models.llm}, "
+                    f"section={section_index + 1}/{len(sections)}, "
+                    "status=failed"
+                ),
+                _elapsed_ms(llm_started_at),
+                level="ERROR",
+            )
+            if failure is not None and failure is not exc:
+                raise failure
+            raise
+        self._log_event(
+            "llm_request",
+            (
+                f"purpose=graph_build, model={self.settings.models.llm}, "
+                f"section={section_index + 1}/{len(sections)}, "
+                f"finish={finish_called}"
+            ),
+            _elapsed_ms(llm_started_at),
+        )
+
+
+def _extract_graph_structured(self, record: _SourceRecord, text: str, *, track_progress: bool = False) -> None:
     """单轮结构化抽取后，将来源事实和规范图谱作为一个事务写入。"""
 
     started_at = time.perf_counter()
@@ -382,6 +445,31 @@ def _extract_graph_structured(self, record: _SourceRecord, text: str) -> None:
         )
     else:
         prepared = GraphDraft(entities=(), relations=())
+
+    if self._factory is not None:
+        from core.ingest.graph_repository import persist_structured_graph
+
+        if track_progress:
+            self._advance_build_step(record.source_id, "graph", "persist", "写入实体与关系")
+        count, truncated = persist_structured_graph(self._factory, record, prepared, self.settings, text=text)
+        if truncated:
+            self._log_event(
+                "graph_candidate_ambiguity",
+                f"source_id={record.source_id}, candidate_l4={self.settings.entity_extraction.candidate_l4}, "
+                f"候选可能被截断，已独立建点：{truncated}",
+                level="WARNING",
+            )
+        if track_progress:
+            self._advance_build_step(record.source_id, "graph", "link", "同步来源关联")
+        self._log_event(
+            "graph_build_done",
+            (
+                f"path={record.relative_path}, source_id={record.source_id}, "
+                f"mode=structured, sections={len(sections)}, nodes={count}"
+            ),
+            _elapsed_ms(started_at),
+        )
+        return
 
     self._advance_build_step(record.source_id, "graph", "persist", "写入实体与关系")
     connection = connect_graph(self.paths)
@@ -414,6 +502,7 @@ def _extract_graph_structured(self, record: _SourceRecord, text: str) -> None:
         )
         _recalculate_edges(connection, old_edge_ids)
 
+        locations = Sections(text)
         mention_by_local: dict[str, str] = {}
         node_by_local: dict[str, str] = {}
         node_index = _DraftNodeIndex(connection)
@@ -429,8 +518,9 @@ def _extract_graph_structured(self, record: _SourceRecord, text: str) -> None:
                 """
                     INSERT INTO entity_mentions (
                         mention_id, source_id, content_hash, local_id, keyword,
-                        summary, aliases, tags, evidence_weight, evidence, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        summary, aliases, tags, evidence_weight, evidence, created_at,
+                        section_id, char_start, char_end, evidence_text, evidence_type, confidence
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                 (
                     mention_id,
@@ -444,6 +534,7 @@ def _extract_graph_structured(self, record: _SourceRecord, text: str) -> None:
                     entity.evidence_weight,
                     entity.evidence,
                     _now_iso(),
+                    *locations.mention(entity.evidence, entity.evidence_weight, (entity.keyword, *entity.aliases)),
                 ),
             )
             connection.execute(
@@ -488,8 +579,9 @@ def _extract_graph_structured(self, record: _SourceRecord, text: str) -> None:
                 """
                     INSERT INTO relation_mentions (
                         mention_id, source_id, content_hash, source_mention_id,
-                        relation, target_mention_id, evidence_weight, evidence, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        relation, target_mention_id, evidence_weight, evidence, created_at,
+                        section_id, char_start, char_end, evidence_text, evidence_type, confidence
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                 (
                     str(uuid4()),
@@ -501,6 +593,7 @@ def _extract_graph_structured(self, record: _SourceRecord, text: str) -> None:
                     relation.evidence_weight,
                     relation.evidence,
                     _now_iso(),
+                    *locations.mention(relation.evidence, relation.evidence_weight),
                 ),
             )
             connection.execute(

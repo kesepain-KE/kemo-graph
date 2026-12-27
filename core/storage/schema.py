@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from contextlib import closing
 from pathlib import Path
 import threading
 from core.settings import AppConfig
@@ -9,11 +10,14 @@ from core.settings import load_config
 
 from core.storage.paths import DatabasePaths, get_database_paths
 from core.storage.connections import _connect
+from core.storage.chunk_index import prepare_chunk_search
+from core.storage.temporal_schema import migrate_facts
 from core.storage.meta import default_graph_meta, default_rag_meta, write_graph_meta, write_rag_meta
 
 _SCHEMA_CACHE_LOCK = threading.Lock()
 _SCHEMA_CACHE_MAX_ENTRIES = 128
 _INITIALIZED_DB_IDS: OrderedDict[str, tuple[int, int]] = OrderedDict()
+_WAL_MODE_DB_IDS: OrderedDict[str, tuple[int, int]] = OrderedDict()
 
 
 def _is_db_schema_initialized(path: Path) -> bool:
@@ -46,6 +50,53 @@ def _mark_db_schema_initialized(path: Path) -> None:
         _INITIALIZED_DB_IDS.move_to_end(key)
         while len(_INITIALIZED_DB_IDS) > _SCHEMA_CACHE_MAX_ENTRIES:
             _INITIALIZED_DB_IDS.popitem(last=False)
+
+
+def _is_wal_mode_initialized(path: Path) -> bool:
+    try:
+        stat = path.stat()
+    except OSError:
+        return False
+    if stat.st_size <= 0:
+        return False
+    key = str(path.resolve())
+    identity = (stat.st_dev, stat.st_ino)
+    with _SCHEMA_CACHE_LOCK:
+        if _WAL_MODE_DB_IDS.get(key) != identity:
+            return False
+        _WAL_MODE_DB_IDS.move_to_end(key)
+        return True
+
+
+def _mark_wal_mode_initialized(path: Path) -> None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return
+    if stat.st_size <= 0:
+        return
+    key = str(path.resolve())
+    identity = (stat.st_dev, stat.st_ino)
+    with _SCHEMA_CACHE_LOCK:
+        _WAL_MODE_DB_IDS[key] = identity
+        _WAL_MODE_DB_IDS.move_to_end(key)
+        while len(_WAL_MODE_DB_IDS) > _SCHEMA_CACHE_MAX_ENTRIES:
+            _WAL_MODE_DB_IDS.popitem(last=False)
+
+
+def _ensure_wal_mode(path: Path) -> None:
+    if _is_wal_mode_initialized(path):
+        return
+    connection = _connect(path)
+    try:
+        mode = str(connection.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+        if mode != "wal":
+            mode = str(connection.execute("PRAGMA journal_mode=WAL").fetchone()[0]).lower()
+        if mode != "wal":
+            raise RuntimeError(f"无法将 {path.name} 设置为 WAL，实际模式为 {mode}")
+        _mark_wal_mode_initialized(path)
+    finally:
+        connection.close()
 
 SOURCES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sources (
@@ -223,6 +274,9 @@ CREATE TABLE IF NOT EXISTS mention_nodes (
 );
 
 CREATE INDEX IF NOT EXISTS idx_nodes_keyword ON nodes(keyword);
+CREATE INDEX IF NOT EXISTS idx_nodes_order ON nodes(keyword COLLATE NOCASE, node_id);
+CREATE INDEX IF NOT EXISTS idx_edges_source_relation ON edges(source_node_id, relation, edge_id);
+CREATE INDEX IF NOT EXISTS idx_edges_target_relation ON edges(target_node_id, relation, edge_id);
 CREATE INDEX IF NOT EXISTS idx_node_sources_node ON node_sources(node_id);
 CREATE INDEX IF NOT EXISTS idx_node_sources_source ON node_sources(source_id);
 CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source_node_id);
@@ -432,6 +486,9 @@ def _ensure_rag_vector_space_column(path: Path) -> None:
             "CREATE INDEX IF NOT EXISTS idx_embeddings_source ON embeddings(source_id)"
         )
         connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_embeddings_space ON embeddings(vector_space_id)"
+        )
+        connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_chunks_source_order ON chunks(source_id, chunk_index, chunk_id)"
         )
         connection.commit()
@@ -524,6 +581,9 @@ def _ensure_rag_entity_community_tables(path: Path) -> None:
                     connection.execute(
                         f"ALTER TABLE {table} ADD COLUMN {name} {declaration}"
                     )
+            connection.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_{table}_space ON {table}(vector_space_id)"
+            )
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_entity_embeddings_node "
             "ON entity_embeddings(node_id)"
@@ -543,16 +603,22 @@ def _ensure_rag_entity_community_tables(path: Path) -> None:
 def _ensure_graph_phase10_columns(path: Path) -> None:
     """幂等迁移旧 graph.db，增加节点证据权重和来源证据字段。"""
 
+    from core.storage.node_terms import upgrade_posting_order
+
     connection = _connect(path)
     try:
+        connection.execute("BEGIN IMMEDIATE")
+        upgrade_posting_order(connection)
         node_columns = {
             str(row[1])
             for row in connection.execute("PRAGMA table_info(nodes)").fetchall()
         }
-        if "weight" not in node_columns:
-            connection.execute(
-                "ALTER TABLE nodes ADD COLUMN weight REAL DEFAULT 1.0"
-            )
+        for name, declaration in {
+            "weight": "REAL DEFAULT 1.0", "aliases": "TEXT", "tags": "TEXT",
+            "ref_count": "INTEGER DEFAULT 0",
+        }.items():
+            if name not in node_columns:
+                connection.execute(f"ALTER TABLE nodes ADD COLUMN {name} {declaration}")
         source_columns = {
             str(row[1])
             for row in connection.execute("PRAGMA table_info(node_sources)").fetchall()
@@ -636,6 +702,67 @@ def _ensure_search_cache_columns(path: Path) -> None:
         connection.close()
 
 
+# 同一条件供章节投影、候选交集和显式锚点查询使用；仅有 direct 标签不算证据。
+DIRECT_LINK_SQL = """cn.evidence_type='direct' AND cn.weight=1.0
+    AND cn.char_start>=0 AND cn.char_end>cn.char_start
+    AND cn.evidence_text<>'' AND length(cn.evidence_text)=cn.char_end-cn.char_start"""
+
+
+_EVIDENCE_COLUMNS = {
+    "section_id": "TEXT",
+    "char_start": "INTEGER",
+    "char_end": "INTEGER",
+    "evidence_text": "TEXT",
+    "evidence_type": "TEXT NOT NULL DEFAULT 'legacy'",
+    "confidence": "REAL",
+}
+
+
+def _ensure_evidence(path: Path, *, graph: bool) -> None:
+    from core.storage.node_terms import migrate_terms
+
+    db = _connect(path)
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        tables = ("entity_mentions", "relation_mentions") if graph else ("chunks", "chunk_nodes")
+        for table in tables:
+            fields = _EVIDENCE_COLUMNS.copy()
+            if table == "chunks":
+                fields.update(source_ranges="TEXT", content_hash="TEXT")
+            elif table == "chunk_nodes":
+                fields["weight"] = "REAL NOT NULL DEFAULT 0.1"
+            columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            for name, declaration in fields.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")
+        if graph:
+            db.execute("""
+                CREATE VIEW IF NOT EXISTS document_nodes AS
+                SELECT source_id, content_hash, node_id, 'document' AS evidence_type,
+                       0.1 AS weight FROM node_sources
+            """)
+        else:
+            db.execute("""
+                CREATE INDEX IF NOT EXISTS idx_chunks_section
+                ON chunks(source_id, content_hash, section_id, chunk_id)
+            """)
+            db.execute(f"""
+                CREATE VIEW IF NOT EXISTS section_nodes AS
+                SELECT DISTINCT c.source_id, c.content_hash, cn.section_id, cn.node_id,
+                       'section' AS evidence_type, 0.5 AS weight
+                FROM chunk_nodes cn JOIN chunks c USING(chunk_id)
+                WHERE {DIRECT_LINK_SQL} AND cn.section_id IS NOT NULL
+            """)
+        db.commit()
+        if graph:
+            migrate_terms(db)
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def initialize_databases(
     data_dir: Path | str | None = None,
     settings: AppConfig | None = None,
@@ -643,6 +770,9 @@ def initialize_databases(
     """幂等创建目录、权威 SQLite、搜索缓存、meta 和空重排缓存。"""
 
     active_settings = settings or load_config()
+    from core.storage.contracts import require_lite
+
+    require_lite(active_settings)
     resolved_data_dir = data_dir or active_settings.resolve_data_dir()
     paths = get_database_paths(resolved_data_dir)
 
@@ -655,12 +785,15 @@ def initialize_databases(
         and paths.rag_meta.exists()
         and paths.rerank_cache.exists()
     ):
+        _ensure_wal_mode(paths.sources_db)
+        _ensure_wal_mode(paths.search_cache_db)
         return paths
 
     paths.graph_dir.mkdir(parents=True, exist_ok=True)
     paths.vector_index_dir.mkdir(parents=True, exist_ok=True)
 
     _initialize_sqlite(paths.sources_db, SOURCES_SCHEMA)
+    _ensure_wal_mode(paths.sources_db)
     _initialize_sqlite(paths.graph_db, GRAPH_SCHEMA)
     _initialize_sqlite(paths.rag_db, RAG_SCHEMA)
     initialize_search_cache(paths)
@@ -668,9 +801,14 @@ def initialize_databases(
     _ensure_source_external_columns(paths.sources_db)
     _ensure_rag_vector_space_column(paths.rag_db)
     _ensure_rag_chunk_hierarchy_columns(paths.rag_db)
+    with closing(_connect(paths.rag_db)) as connection:
+        prepare_chunk_search(connection)
     _ensure_rag_entity_community_tables(paths.rag_db)
     _ensure_graph_phase10_columns(paths.graph_db)
     _ensure_graph_entity_embedding_column(paths.graph_db)
+    _ensure_evidence(paths.graph_db, graph=True)
+    _ensure_evidence(paths.rag_db, graph=False)
+    migrate_facts(paths.graph_db, reconcile=False)
 
     _mark_db_schema_initialized(paths.sources_db)
     _mark_db_schema_initialized(paths.graph_db)
@@ -689,8 +827,10 @@ def initialize_search_cache(paths: DatabasePaths) -> None:
     """只初始化独立搜索缓存，不触碰 Graph/RAG 权威数据。"""
 
     if _is_db_schema_initialized(paths.search_cache_db):
+        _ensure_wal_mode(paths.search_cache_db)
         return
     _initialize_sqlite(paths.search_cache_db, SEARCH_CACHE_SCHEMA)
+    _ensure_wal_mode(paths.search_cache_db)
     _ensure_search_cache_columns(paths.search_cache_db)
     _mark_db_schema_initialized(paths.search_cache_db)
 

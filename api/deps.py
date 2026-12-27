@@ -22,6 +22,11 @@ class RuntimeContext:
     external_dir: Path
     config_path: Path
 
+    def close(self) -> None:
+        """RuntimeContext owns no long-lived storage resource."""
+
+        return None
+
 
 def create_context(
     *,

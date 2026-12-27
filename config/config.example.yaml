@@ -1,7 +1,10 @@
 # Copy to config.yaml and set your gateway key. config.yaml is ignored by Git.
 max_query_depth: 5
 default_confidence: 0.7
-max_documents: 1000
+max_documents: 250000
+scan_warn_ratio: 0.8
+scan_hash_block_bytes: 1048576
+scan_max_hash_bytes: null
 web_node_load_depth: 2
 web_node_label_threshold: 3
 summary_trigger_file_count: 5
@@ -25,6 +28,20 @@ graph_extract_granularity: large
 graph_extract_chunk_size: 12000
 graph_extract_concurrency: 3
 graph_path_limit: 50
+# 档位限制实际遍历深度；旧 graph_path_limit 仍是额外的路径上限。
+graph_traversal:
+  profile: standard
+  fast: {start_nodes: 3, max_depth: 1, per_node: 10, max_nodes: 50, max_edges: 100, max_paths: 10, context_tokens: 2000}
+  standard: {start_nodes: 8, max_depth: 2, per_node: 20, max_nodes: 200, max_edges: 500, max_paths: 30, context_tokens: 8000}
+  deep: {start_nodes: 16, max_depth: 4, per_node: 50, max_nodes: 1000, max_edges: 3000, max_paths: 100, context_tokens: 32000}
+hybrid_timeout_seconds: 120
+federation:
+  # null 保留全库查询；显式正整数启用意图路由及数量上限。
+  route_limit: null
+  max_workers: 4
+  provider_concurrency: 4
+  embedding_concurrency: 2
+  store_timeout_seconds: 60
 graph_organize_similarity: 0.86
 maintenance_job_history_limit: 100
 log_dir: log

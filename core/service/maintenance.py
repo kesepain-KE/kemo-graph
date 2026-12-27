@@ -313,7 +313,7 @@ class MaintenanceService:
         """重读新增、变化、删除和失败文档；未变化文档保持跳过。"""
 
         from core.maintenance.library import build_paths
-        build_paths(self.context.documents, "")
+        build_paths(self.context.documents, "", metadata_first=True)
         return KnowledgeBaseRebuilder(
             self.context.data_dir,
             self.context.external_dir,

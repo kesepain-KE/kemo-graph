@@ -29,6 +29,28 @@
 .graph-layout--studio .graph-control-bubble { height: 100%; min-height: 0; border-radius: var(--radius-lg); box-shadow: var(--shadow); }
 .graph-page .graph-fullscreen-toolbar { top: 12px; left: 12px; gap: 6px; }
 .graph-page .graph-fullscreen-button { min-height: 32px; padding: 0 9px; border-radius: var(--radius-sm); font-size: 11px; font-weight: 500; }
+.graph-lod-bar { position: absolute; top: 52px; left: 12px; z-index: 9; display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; max-width: calc(100% - 190px); padding: 6px 9px; border: 1px solid var(--line); border-radius: var(--radius-md); background: color-mix(in srgb, var(--surface) 92%, transparent); backdrop-filter: blur(8px); box-shadow: var(--shadow); font-size: 11px; color: var(--text); }
+.graph-lod-bar__levels { display: inline-flex; align-items: center; gap: 3px; }
+.graph-lod-bar__levels > svg { color: var(--muted); margin-right: 2px; }
+.graph-lod-bar__levels > button { padding: 3px 7px; border: 1px solid transparent; border-radius: var(--radius-xs); background: transparent; color: var(--muted-strong); font-size: 10px; font-weight: 500; cursor: pointer; }
+.graph-lod-bar__levels > button:hover { background: var(--surface-soft); color: var(--text); }
+.graph-lod-bar__levels > button.is-active { border-color: var(--line-strong); background: var(--surface-strong); color: var(--text); font-weight: 600; }
+.graph-lod-bar__status { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 10px; color: var(--muted-strong); }
+.graph-lod-pill { padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 600; }
+.graph-lod-pill.is-partial { background: color-mix(in srgb, #f59e0b 18%, transparent); color: #b45309; }
+.graph-lod-pill.is-complete { background: color-mix(in srgb, #00a98f 16%, transparent); color: #047857; }
+.graph-lod-bar__hint { color: var(--muted); }
+.graph-lod-bar__actions { display: inline-flex; align-items: center; gap: 5px; }
+.graph-lod-action { display: inline-flex; align-items: center; gap: 4px; padding: 3px 8px; border: 1px solid var(--line-strong); border-radius: var(--radius-xs); background: var(--surface); color: var(--text); font-size: 10px; font-weight: 600; cursor: pointer; }
+.graph-lod-action:hover { background: var(--surface-soft); }
+.graph-lod-action.is-primary { border-color: #00a98f; background: color-mix(in srgb, #00a98f 14%, var(--surface)); color: #047857; }
+.graph-lod-action.is-cancel { border-color: var(--danger); color: var(--danger); }
+.graph-canvas.is-obsidian .graph-lod-bar { --line: #38383e; --line-strong: #4b4b53; --surface: #1e2027; --surface-soft: #25252c; --surface-strong: #33333b; --text: #ededf0; --muted: #9898a6; --muted-strong: #c2c2ce; }
+.graph-canvas.is-obsidian .graph-lod-pill.is-partial { color: #fbbf24; }
+.graph-canvas.is-obsidian .graph-lod-pill.is-complete,
+.graph-canvas.is-obsidian .graph-lod-action.is-primary { color: #5eead4; }
+.graph-svg-guard-banner { position: absolute; bottom: 56px; right: 12px; z-index: 10; display: inline-flex; align-items: center; gap: 6px; max-width: min(440px, calc(100% - 24px)); padding: 6px 10px; border: 1px solid color-mix(in srgb, #f59e0b 45%, var(--line)); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--surface) 94%, transparent); font-size: 10px; color: var(--text); box-shadow: var(--shadow); }
+.graph-svg-guard-banner > button { padding: 2px 7px; border: 1px solid var(--line-strong); border-radius: var(--radius-xs); background: var(--surface-soft); color: var(--text); font-size: 10px; cursor: pointer; white-space: nowrap; }
 .graph-page .canvas-tools { top: 12px; right: 12px; border-radius: var(--radius-md); padding: 4px; gap: 2px; box-shadow: var(--shadow); }
 .graph-page .canvas-tools .icon-button { height: 28px; width: 28px; border-radius: var(--radius-xs); }
 .graph-page .canvas-tools .icon-button[aria-pressed="true"] { color: var(--text); background: var(--surface-strong); }
@@ -123,6 +145,8 @@
   .graph-page .canvas-tools { top: 55px; }
   .graph-page .graph-settings-button { top: 96px; }
   .graph-page .graph-renderer-fallback__note { top: 138px; }
+  .graph-lod-bar { top: 136px; left: 8px; right: 8px; max-width: calc(100% - 16px); padding: 5px 7px; }
+  .graph-svg-guard-banner { bottom: 60px; left: 8px; right: 8px; max-width: calc(100% - 16px); }
   .graph-page .graph-legend { padding: 7px; }
   .graph-layout--studio .graph-canvas { height: 440px; }
   .graph-layout.graph-layout--studio:fullscreen { overflow-y: auto; grid-template-columns: minmax(0, 1fr); }

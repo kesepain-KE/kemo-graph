@@ -1,0 +1,29 @@
+{
+  "format_version": "kemo-bench-frontend-capture-v1",
+  "capture_id": "synthetic-analyzer-fixture-only",
+  "captured_at": "2026-12-25T00:00:00Z",
+  "full_graph": {"nodes": 50000, "edges": 53684},
+  "requests": [
+    {
+      "url": "/api/v1/graph/visualization/meta",
+      "phase": "first_screen",
+      "status": 200,
+      "bytes": 207,
+      "decoded_bytes": 207,
+      "graph_nodes": 0,
+      "graph_edges": 0,
+      "duration_ms": 12.0
+    },
+    {
+      "url": "/api/v1/graph/neighborhood/anchor",
+      "phase": "first_screen",
+      "status": 200,
+      "bytes": 310236,
+      "decoded_bytes": 310236,
+      "graph_nodes": 246,
+      "graph_edges": 329,
+      "duration_ms": 56.0
+    }
+  ],
+  "notes": "Synthetic analyzer fixture only; not a real browser capture."
+}

@@ -1,322 +1,530 @@
 from __future__ import annotations
+
 from collections import OrderedDict
+from contextlib import closing, contextmanager
+from dataclasses import replace
 import os
-import threading
+import sqlite3
+from functools import lru_cache
 from pathlib import Path
-from typing import Any, Sequence
+import threading
+from typing import Sequence
+from uuid import uuid4
+
 import numpy as np
-from core.common.cache import file_revision
+
+from core.common.cache import database_revision, file_revision
+from core.rag import flat_delta as delta, vector_journal as journal
 from core.rag.errors import FaissUnavailableError, IndexIntegrityError
+from core.rag.flat_file import FlatFile, digest
+from core.storage import connect_rag, get_knowledge_base_lock
 
 try:
     import faiss
-except ImportError:  # pragma: no cover - covered by runtime dependency checks
-    faiss = None  # type: ignore[assignment]
+except ImportError:  # pragma: no cover
+    faiss = None
+
 
 _INDEX_CACHE_LOCK = threading.Lock()
-_INDEX_CACHE: OrderedDict[tuple[str, int], tuple[tuple, Any, frozenset[int]]] = OrderedDict()
-_INDEX_CACHE_MAX_ENTRIES = 64
+_INDEX_CACHE = OrderedDict()
 
 
-def _cached_index_ids(index: Any) -> frozenset[int]:
-    return frozenset(int(value) for value in faiss.vector_to_array(index.id_map).tolist())
+@lru_cache(maxsize=128)
+def _verified_digest(path, revision):
+    return digest(path)
 
 
-def _store_index_cache(path: Path, dimensions: int, index: Any, ids: frozenset[int]) -> None:
-    try:
-        key = (str(path.resolve()), dimensions)
-        rev = file_revision(path)
-    except OSError:
-        return
+def _block(key, codes, dimensions, budget):
+    """Cache immutable FlatIP blocks only, never managers or Python ID sets."""
     with _INDEX_CACHE_LOCK:
-        _INDEX_CACHE[key] = (rev, index, ids)
-        _INDEX_CACHE.move_to_end(key)
-        while len(_INDEX_CACHE) > _INDEX_CACHE_MAX_ENTRIES:
-            _INDEX_CACHE.popitem(last=False)
+        used = sum(size for _, size in _INDEX_CACHE.values())
+        while used > budget:
+            used -= _INDEX_CACHE.popitem(last=False)[1][1]
+        if key is not None and key in _INDEX_CACHE:
+            _INDEX_CACHE.move_to_end(key)
+            return _INDEX_CACHE[key][0]
+        index = faiss.IndexFlatIP(dimensions)
+        index.add(np.frombuffer(codes, "<f4").reshape(-1, dimensions))
+        size = len(codes) + 512
+        if key is not None and size <= budget:
+            while used + size > budget:
+                used -= _INDEX_CACHE.popitem(last=False)[1][1]
+            _INDEX_CACHE[key] = index, size
+        return index
 
 
 class FaissIndexManager:
-    """管理持久化的 IndexIDMap2 + IndexFlatIP 索引。"""
+    """Immutable IDMap2(FlatIP) base plus a row-addressable exact Flat delta."""
 
     def __init__(
         self,
         index_path: Path | str,
         dimensions: int,
         *,
-        autoload: bool = True,
-    ) -> None:
+        autoload=True,
+        paths=None,
+        settings=None,
+    ):
         if faiss is None:
             raise FaissUnavailableError("缺少 faiss-cpu，请先安装 requirements.txt")
         if dimensions < 1:
             raise ValueError("dimensions 必须大于等于 1")
         self.index_path = Path(index_path)
         self.dimensions = dimensions
-        self._lock = threading.RLock()
-        self._index: Any | None = None
-        self._ids_cache: frozenset[int] | None = None
-        if autoload and self.index_path.exists():
+        self.flat = FlatFile(self.index_path, dimensions)
+        self.delta_path = self.index_path.with_suffix(".delta-v1.sqlite")
+        self.paths = paths
+        self.table = journal.TABLES.get(self.index_path.name)
+        self.model = settings.models.embedding if settings else None
+        self.options = settings.vector_search if settings else None
+        self._lock = get_knowledge_base_lock(self.index_path.parent)
+        self._known = self._base = self._legacy = self._legacy_db = None
+        self._empty = not autoload or not self.index_path.exists()
+        if not self._empty:
             self.load()
-        else:
-            self.create()
 
-    @property
-    def count(self) -> int:
-        with self._lock:
-            return int(self._require_index().ntotal)
+    def _hash(self):
+        rev = file_revision(self.index_path)
+        if self._base is None or self._base[0] != rev:
+            self._base = rev, _verified_digest(self.index_path, rev)
+        return self._base[1]
 
-    @property
-    def ids(self) -> set[int]:
-        with self._lock:
-            if self._ids_cache is not None:
-                return set(self._ids_cache)
-            index = self._require_index()
-            cached = _cached_index_ids(index)
-            self._ids_cache = cached
-            return set(cached)
-
-    def create(self, *, persist: bool = False) -> None:
-        """创建空的精确内积索引。"""
-
-        with self._lock:
-            new_index = self._new_index()
-            if persist:
-                self._persist(new_index)
-                _store_index_cache(self.index_path, self.dimensions, new_index, frozenset())
-            self._index = new_index
-            self._ids_cache = frozenset()
-
-    def load(self) -> None:
-        """从磁盘加载并校验索引类型和维度；命中未变更文件指纹时复用内存索引。"""
-
-        cache_key = (str(self.index_path.resolve()), self.dimensions)
-        try:
+    def _check(self, db):
+        current = journal.state(db, self.table)
+        if not self.index_path.exists():
+            return False
+        if current is None:
             rev = file_revision(self.index_path)
-        except OSError:
-            rev = None
-        if rev is not None and (len(rev) <= 2 or rev[1] != "missing"):
-            with _INDEX_CACHE_LOCK:
-                hit = _INDEX_CACHE.get(cache_key)
-                if hit is not None and hit[0] == rev:
-                    _INDEX_CACHE.move_to_end(cache_key)
-                    with self._lock:
-                        self._index = hit[1]
-                        self._ids_cache = hit[2]
-                    return
-
-        with self._lock:
-            try:
-                loaded = faiss.read_index(str(self.index_path))
-            except Exception as exc:
+            db_rev = database_revision(self.paths.rag_db)
+            if (
+                self._legacy is None
+                or self._legacy[0] != rev
+                or db_rev is None
+                or db_rev != self._legacy_db
+            ):
+                space = journal.first_space(db, self.table)
+                try:
+                    journal.verify_base(
+                        db,
+                        self.table,
+                        self.model,
+                        self.flat,
+                        space,
+                        self.options.flat_batch_size,
+                        ordered=False,
+                    )
+                except IndexIntegrityError:
+                    return False
+                self._legacy = rev, self.flat.count(), space, self._hash()
+                self._legacy_db = db_rev
+                self._known = None
+            return True
+        if current["model"] != self.model or current["dimensions"] != self.dimensions:
+            if current["live"]:
                 raise IndexIntegrityError(
-                    f"无法加载 FAISS 索引：{self.index_path}: {exc}"
-                ) from exc
-            self._validate_index(loaded)
-            ids = _cached_index_ids(loaded)
-            self._index = loaded
-            self._ids_cache = ids
-            _store_index_cache(self.index_path, self.dimensions, loaded, ids)
-
-    def save(self) -> None:
-        """将当前索引原子写入磁盘。"""
-
-        with self._lock:
-            index = self._require_index()
-            self._persist(index)
-            ids = self._ids_cache if self._ids_cache is not None else _cached_index_ids(index)
-            self._ids_cache = ids
-            _store_index_cache(self.index_path, self.dimensions, index, ids)
-
-    def add(
-        self,
-        vector_ids: Sequence[int],
-        vectors: Sequence[Sequence[float]] | np.ndarray,
-    ) -> None:
-        """原子添加带稳定 ID 的向量。"""
-
-        ids = _validate_vector_ids(vector_ids)
-        matrix = _as_float32_matrix(vectors, self.dimensions)
-        if len(ids) != len(matrix):
-            raise ValueError("vector_ids 数量必须与 vectors 数量一致")
-        if not ids:
-            return
-        if len(set(ids)) != len(ids):
-            raise IndexIntegrityError("同一批次包含重复 vector_id")
-        with self._lock:
-            existing_ids = {
-                int(value)
-                for value in faiss.vector_to_array(
-                    self._require_index().id_map
-                ).tolist()
-            }
-            duplicates = existing_ids.intersection(ids)
-            if duplicates:
-                raise IndexIntegrityError(
-                    f"FAISS 中已存在 vector_id：{sorted(duplicates)}"
+                    "向量模型或维度与当前配置不一致，需重新 embedding"
                 )
-            candidate = faiss.clone_index(self._require_index())
-            candidate.add_with_ids(matrix, np.asarray(ids, dtype=np.int64))
-            self._persist(candidate)
-            self._index = candidate
-            new_ids = _cached_index_ids(candidate)
-            self._ids_cache = new_ids
-            _store_index_cache(self.index_path, self.dimensions, candidate, new_ids)
+            return False
+        if current["version"] != journal.VERSION or self._hash() != current["sha"]:
+            return False
+        self._legacy = None
+        self._known = delta.synchronize(db, self.delta_path, current, self._known)
+        return True
 
-    def delete(self, vector_ids: Sequence[int]) -> int:
-        """物理删除指定向量并返回实际删除数量。"""
+    def ensure(self):
+        """Return True when SQLite required a base rebuild or delta repair."""
+        # Legacy verification needs a fresh TEMP schema; delta writes use a separate file.
+        paths = replace(self.paths, read_only=True)
+        with self._lock, closing(connect_rag(paths)) as db:
+            before = file_revision(self.delta_path)
+            db.execute("BEGIN")
+            ok = self._check(db)
+            db.rollback()
+            if not ok:
+                self.compact(force=True)
+            self._empty = False
+            return not ok or before != file_revision(self.delta_path)
 
-        ids = _validate_vector_ids(vector_ids)
-        if not ids:
-            return 0
-        with self._lock:
-            candidate = faiss.clone_index(self._require_index())
-            removed = int(candidate.remove_ids(np.asarray(ids, dtype=np.int64)))
-            if removed:
-                self._persist(candidate)
-                self._index = candidate
-                new_ids = _cached_index_ids(candidate)
-                self._ids_cache = new_ids
-                _store_index_cache(self.index_path, self.dimensions, candidate, new_ids)
-            return removed
+    def prepare(self, db):
+        """Called inside BEGIN IMMEDIATE, before the first legacy Store write."""
+        current = journal.state(db, self.table)
+        if current is not None:
+            if (
+                current["model"] != self.model
+                or current["dimensions"] != self.dimensions
+                or current["version"] != journal.VERSION
+            ):
+                raise IndexIntegrityError("向量写入前配置或版本已变化")
+        else:
+            if self._legacy is None or self._legacy[0] != file_revision(
+                self.index_path
+            ):
+                raise IndexIntegrityError("旧 FAISS 索引尚未校验")
+            _, count, space, sha = self._legacy
+            journal.initialize(db, self.table, self.model, self.flat, sha, count, space)
 
-    def replace(
-        self,
-        remove_ids: Sequence[int],
-        add_ids: Sequence[int],
-        vectors: Sequence[Sequence[float]] | np.ndarray,
-    ) -> int:
-        """在单次原子持久化中删除旧向量并加入新向量。"""
+    def retained_space(self, db):
+        """Space of surviving rows after the transaction's deletes."""
+        return journal.state(db, self.table)["space"]
 
-        old_ids = _validate_vector_ids(remove_ids)
-        new_ids = _validate_vector_ids(add_ids)
-        matrix = _as_float32_matrix(vectors, self.dimensions)
-        if len(new_ids) != len(matrix):
-            raise ValueError("add_ids 数量必须与 vectors 数量一致")
-        if len(set(new_ids)) != len(new_ids):
-            raise IndexIntegrityError("同一批次包含重复的新 vector_id")
-        if not old_ids and not new_ids:
-            return 0
-
-        with self._lock:
-            candidate = faiss.clone_index(self._require_index())
-            removed = (
-                int(candidate.remove_ids(np.asarray(old_ids, dtype=np.int64)))
-                if old_ids
-                else 0
+    def compact(self, *, force=False, stop=None, max_batches=None):
+        """Explicit low-traffic task. None means suspended, not published."""
+        if max_batches is not None and max_batches < 1:
+            raise ValueError("max_batches 必须大于零")
+        with self._lock, closing(connect_rag(self.paths, file_temp_store=True)) as db:
+            opts = self.options
+            if not force:
+                self.ensure()
+                current = journal.state(db, self.table)
+                if current is None:
+                    return self._legacy[1]
+                with delta.reader(self.delta_path) as side:
+                    total, added = side.execute(
+                        "SELECT COUNT(*),COUNT(code) FROM delta"
+                    ).fetchone()
+                base = max(1, current["base"])
+                if (
+                    not current["checkpoint"]
+                    and added < opts.flat_delta_entries
+                    and added / base < opts.flat_delta_ratio
+                    and (total - added) / base < opts.flat_tombstone_ratio
+                ):
+                    return current["live"]
+            count = journal.merge(
+                db,
+                self.table,
+                self.model,
+                self.flat,
+                opts.flat_batch_size,
+                stop,
+                max_batches,
             )
-            remaining_ids = {
-                int(value) for value in faiss.vector_to_array(candidate.id_map).tolist()
-            }
-            duplicates = remaining_ids.intersection(new_ids)
-            if duplicates:
+            if count is not None:
+                self._legacy = None
+                self._empty = False
+                db.execute("BEGIN")
+                if not self._check(db):
+                    raise IndexIntegrityError("FAISS 发布后版本不一致")
+            return count
+
+    def _check_detached(self, side, meta):
+        # Health checks and standalone consumers must never use an outdated
+        # Store projection during the SQL commit -> sidecar publish window.
+        rag = self.index_path.parent.parent / "rag.db"
+        if (
+            not self.table
+            or self.index_path.parent.name != "vector_index"
+            or not rag.exists()
+        ):
+            return
+        with delta.reader(rag) as db:
+            db.row_factory = sqlite3.Row
+            current = journal.state(db, self.table)
+            if current is None:
+                if meta is None:
+                    return
+            elif meta == delta.projection(current) and delta.matches(db, side, meta):
+                return
+        raise IndexIntegrityError("向量投影待恢复，请先执行 ensure_index_consistency")
+
+    @contextmanager
+    def _snapshot(self, *, verify_end=False):
+        with self._lock:
+            if self.paths:
+                self.ensure()
+                if self._legacy and self._known is None:
+                    yield None, self._legacy[1], self._legacy[2]
+                    if verify_end:
+                        self._verify_end(None)
+                    return
+            elif self._empty:
+                yield None, 0, None
+                return
+            if not self.delta_path.exists():
+                if self.paths:
+                    raise IndexIntegrityError("向量增量文件缺失")
+                self._check_detached(None, None)
+                yield None, self.flat.count(), None
+                return
+            with delta.reader(self.delta_path) as side:
+                meta = delta.manifest(side)
+                if meta["dimensions"] != self.dimensions or self._hash() != meta["sha"]:
+                    raise IndexIntegrityError("主索引与增量清单不匹配")
+                if self.paths and self._known[1] != meta:
+                    raise IndexIntegrityError("检索期间向量版本已变化")
+                if not self.paths:
+                    self._check_detached(side, meta)
+                yield side, meta["live"], meta["space"]
+                if verify_end:
+                    if self.paths:
+                        self._verify_end(meta)
+                    else:
+                        self._check_detached(side, meta)
+
+    def _verify_end(self, expected):
+        # A SQLite writer can commit while the native Flat search releases the GIL.
+        with closing(connect_rag(self.paths)) as db:
+            state = journal.state(db, self.table)
+            actual = delta.projection(state) if state is not None else None
+            if actual != expected:
                 raise IndexIntegrityError(
-                    f"FAISS 中已存在新的 vector_id：{sorted(duplicates)}"
+                    "GRAPH_CHANGED: 检索期间向量版本已变化，请重试"
                 )
-            if new_ids:
-                candidate.add_with_ids(matrix, np.asarray(new_ids, dtype=np.int64))
-            self._persist(candidate)
-            self._index = candidate
-            cached_ids = _cached_index_ids(candidate)
-            self._ids_cache = cached_ids
-            _store_index_cache(self.index_path, self.dimensions, candidate, cached_ids)
-            return removed
 
-    def search(
-        self,
-        vectors: Sequence[Sequence[float]] | np.ndarray,
-        top_k: int,
-    ) -> list[list[tuple[int, float]]]:
-        """对每个查询向量返回按内积分数降序排列的 ``(id, score)``。"""
+    @property
+    def count(self):
+        with self._snapshot() as (_, count, _):
+            return count
 
+    @property
+    def space(self):
+        with self._snapshot() as (_, _, space):
+            return space
+
+    @property
+    def ids(self):
+        with self._snapshot() as (side, count, _):
+            if not count and self._empty:
+                return set()
+            ids = set()
+            for batch, _ in self.flat.blocks(1024, ids_only=True):
+                ids.update(map(int, batch))
+            if side:
+                for value, deleted in side.execute("SELECT id,code IS NULL FROM delta"):
+                    (ids.discard if deleted else ids.add)(value)
+            if len(ids) != count:
+                raise IndexIntegrityError("FAISS ID 数量不一致")
+            return ids
+
+    def load(self):
+        self._empty = False
+        if self.paths:
+            self.ensure()
+        else:
+            self.flat.count()
+            with self._snapshot():
+                pass
+
+    def create(self, *, persist=False):
+        if persist:
+            self.rebuild([], [])
+        else:
+            self._empty = True
+
+    def save(self):
+        if self._empty:
+            self.create(persist=True)
+
+    def add(self, vector_ids, vectors):
+        self.replace([], vector_ids, vectors)
+
+    def delete(self, vector_ids):
+        return self.replace(vector_ids, [], [])
+
+    def replace(self, remove_ids, add_ids, vectors):
+        old = set(_validate_vector_ids(remove_ids))
+        new = _validate_vector_ids(add_ids)
+        matrix = _as_float32_matrix(vectors, self.dimensions)
+        if len(new) != len(matrix):
+            raise ValueError("add_ids 数量必须与 vectors 数量一致")
+        if len(set(new)) != len(new):
+            raise IndexIntegrityError("同一批次包含重复的新 vector_id")
+        if not old and not new:
+            return 0
+        with self._lock:
+            if not self.paths:
+                return self._standalone(old, new, matrix)
+            with closing(connect_rag(self.paths)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                current = journal.state(db, self.table)
+                if current is None:
+                    # Legacy callers may have committed SQL before invoking this API.
+                    self.prepare(db)
+                    for value in old.union(new):
+                        db.execute(
+                            "UPDATE flat_manifest_v1 SET revision=revision+1 WHERE kind=?",
+                            (self.table,),
+                        )
+                        db.execute(
+                            """INSERT INTO flat_outbox_v1 SELECT kind,?,revision,?
+                            FROM flat_manifest_v1 WHERE kind=?""",
+                            (value, int(value in old), self.table),
+                        )
+                    db.execute(
+                        "UPDATE flat_manifest_v1 SET space=? WHERE kind=?",
+                        (journal.first_space(db, self.table), self.table),
+                    )
+                for value, vector in zip(new, matrix, strict=True):
+                    row = db.execute(
+                        f"SELECT vector_blob FROM {self.table} WHERE vector_id=?",
+                        (value,),
+                    ).fetchone()
+                    if not row or row[0] != vector.tobytes():
+                        raise IndexIntegrityError("新增向量必须先提交到 SQLite")
+                for value in old.difference(new):
+                    if db.execute(
+                        f"SELECT 1 FROM {self.table} WHERE vector_id=?", (value,)
+                    ).fetchone():
+                        raise IndexIntegrityError("删除向量必须先提交到 SQLite")
+                if current is None:
+                    db.execute(
+                        f"""UPDATE flat_manifest_v1 SET live=(SELECT COUNT(*) FROM {self.table})
+                                WHERE kind=?""",
+                        (self.table,),
+                    )
+                    db.commit()
+                    db.execute("BEGIN")
+                removed = self._removed(db, old)
+                if not self._check(db):
+                    raise IndexIntegrityError("主索引失效，需从 SQLite 恢复")
+                return removed
+
+    def _removed(self, db, old):
+        if not old:
+            return 0
+        previous = {}
+        if self.delta_path.exists():
+            try:
+                with delta.reader(self.delta_path) as side:
+                    for value in old:
+                        row = side.execute(
+                            "SELECT code IS NOT NULL FROM delta WHERE id=?", (value,)
+                        ).fetchone()
+                        if row:
+                            previous[value] = row[0]
+            except sqlite3.DatabaseError:
+                # A damaged projection will be regenerated by _check.
+                previous.clear()
+        for value in old.difference(previous):
+            row = db.execute(
+                "SELECT was_in_base FROM flat_outbox_v1 WHERE kind=? AND id=?",
+                (self.table, value),
+            ).fetchone()
+            previous[value] = row[0] if row else 0
+        return sum(previous.values())
+
+    def _standalone(self, old, new, matrix):
+        if self._empty:
+            self.rebuild(new, matrix)
+            return 0
+        affected = old.union(new)
+        found = set()
+        with self._snapshot() as (side, count, _):
+            for ids, _ in self.flat.blocks(1024, ids_only=True):
+                found.update(affected.intersection(map(int, ids)))
+            if side:
+                for value in affected:
+                    row = side.execute(
+                        "SELECT code IS NULL FROM delta WHERE id=?", (value,)
+                    ).fetchone()
+                    if row:
+                        (found.discard if row[0] else found.add)(value)
+                meta = delta.manifest(side)
+            else:
+                meta = self._metadata(count)
+        if found.difference(old).intersection(new):
+            raise IndexIntegrityError("FAISS 中已存在 vector_id")
+        removed = len(found.intersection(old))
+        meta.update(live=count - removed + len(new), revision=meta["revision"] + 1)
+        changes = dict.fromkeys(old.intersection(found))
+        changes.update((i, v.tobytes()) for i, v in zip(new, matrix, strict=True))
+        delta.write(self.delta_path, meta, changes.items(), reset=side is None)
+        return removed
+
+    def _metadata(self, count):
+        return dict(
+            version=1,
+            epoch=uuid4().hex,
+            dimensions=self.dimensions,
+            sha=self._hash(),
+            live=count,
+            revision=0,
+            space=None,
+            metric="IP",
+            normalization="as_stored",
+        )
+
+    def rebuild(self, vector_ids, vectors):
+        ids = _validate_vector_ids(vector_ids)
+        matrix = _as_float32_matrix(vectors, self.dimensions)
+        if len(ids) != len(matrix) or len(set(ids)) != len(ids):
+            raise IndexIntegrityError("重建数据 ID 重复或数量不一致")
+        with self._lock:
+            if self.paths:
+                self.compact(force=True)
+                return
+            stage = FlatFile(
+                self.index_path.with_suffix(".build-v1.tmp"), self.dimensions
+            )
+            stage.start(len(ids))
+            stage.append(len(ids), 0, ids, matrix.tobytes())
+            stage.count()
+            os.replace(stage.path, self.index_path)
+            self._empty = False
+            if self.delta_path.exists():
+                delta.write(self.delta_path, self._metadata(len(ids)), [], reset=True)
+
+    def search(self, vectors, top_k, *, expected_space=None):
         if top_k < 1:
             raise ValueError("top_k 必须大于等于 1")
         matrix = _as_float32_matrix(vectors, self.dimensions)
-        if len(matrix) == 0:
-            return []
-        with self._lock:
-            index = self._require_index()
-            if index.ntotal == 0:
-                return [[] for _ in range(len(matrix))]
-            limit = min(top_k, int(index.ntotal))
-            scores, ids = index.search(matrix, limit)
-        return [
-            [
-                (int(vector_id), float(score))
-                for vector_id, score in zip(row_ids, row_scores, strict=True)
-                if vector_id >= 0
-            ]
-            for row_ids, row_scores in zip(ids, scores, strict=True)
-        ]
+        results = [[] for _ in matrix]
+        if not results:
+            return results
+        batch = self.options.flat_batch_size if self.options else 512
+        budget = self.options.flat_cache_bytes if self.options else 0
 
-    def rebuild(
-        self,
-        vector_ids: Sequence[int],
-        vectors: Sequence[Sequence[float]] | np.ndarray,
-    ) -> None:
-        """使用完整向量集合重建并原子替换索引。"""
+        def collect(ids, codes, hidden, key=None):
+            index = _block(key, codes, self.dimensions, budget)
+            limit = min(top_k + len(hidden), len(ids))
+            if not limit or len(hidden) == len(ids):
+                return
+            scores, labels = index.search(matrix, limit)
+            for hits, row, distances in zip(results, labels, scores, strict=True):
+                for pos, score in zip(row, distances, strict=True):
+                    if pos >= 0 and int(ids[pos]) not in hidden:
+                        hits.append((int(ids[pos]), float(score)))
+                hits.sort(key=lambda hit: -hit[1])
+                del hits[top_k:]
 
-        ids = _validate_vector_ids(vector_ids)
-        matrix = _as_float32_matrix(vectors, self.dimensions)
-        if len(ids) != len(matrix):
-            raise ValueError("vector_ids 数量必须与 vectors 数量一致")
-        if len(set(ids)) != len(ids):
-            raise IndexIntegrityError("重建数据包含重复 vector_id")
+        with self._snapshot(verify_end=True) as (side, count, space):
+            if expected_space and space and space != expected_space:
+                raise IndexIntegrityError("检索期间向量空间已变化")
+            if not count:
+                return results
+            rev = file_revision(self.index_path)
+            for part, (ids, codes) in enumerate(self.flat.blocks(batch)):
+                hidden = set()
+                if side:
+                    params = ",".join("?" for _ in ids)
+                    hidden = {
+                        r[0]
+                        for r in side.execute(
+                            f"SELECT id FROM delta WHERE id IN ({params})",
+                            tuple(map(int, ids)),
+                        )
+                    }
+                collect(
+                    ids,
+                    codes,
+                    hidden,
+                    (rev, self.model, space, self.dimensions, batch, part),
+                )
+            if side:
+                cursor = side.execute(
+                    "SELECT id,code FROM delta WHERE code IS NOT NULL ORDER BY id"
+                )
+                while rows := cursor.fetchmany(batch):
+                    collect([r[0] for r in rows], b"".join(r[1] for r in rows), set())
+        return results
 
-        with self._lock:
-            candidate = self._new_index()
-            if ids:
-                candidate.add_with_ids(matrix, np.asarray(ids, dtype=np.int64))
-            self._persist(candidate)
-            self._index = candidate
-            new_ids = frozenset(ids)
-            self._ids_cache = new_ids
-            _store_index_cache(self.index_path, self.dimensions, candidate, new_ids)
-
-    def _new_index(self) -> Any:
-        return faiss.IndexIDMap2(faiss.IndexFlatIP(self.dimensions))
-
-    def _require_index(self) -> Any:
-        if self._index is None:
-            raise IndexIntegrityError("FAISS 索引尚未创建或加载")
-        return self._index
-
-    def _validate_index(self, index: Any) -> None:
-        if not isinstance(index, faiss.IndexIDMap2):
-            raise IndexIntegrityError("FAISS 索引类型必须是 IndexIDMap2")
-        if int(index.d) != self.dimensions:
-            raise IndexIntegrityError(
-                f"FAISS 维度不一致：期望 {self.dimensions}，实际 {index.d}"
-            )
-        ids = faiss.vector_to_array(index.id_map)
-        if len(ids) != len(set(int(value) for value in ids.tolist())):
-            raise IndexIntegrityError("FAISS 索引包含重复 vector_id")
-
-    def _persist(self, index: Any) -> None:
-        self.index_path.parent.mkdir(parents=True, exist_ok=True)
-        temporary_path = self.index_path.with_suffix(self.index_path.suffix + ".tmp")
-        try:
-            faiss.write_index(index, str(temporary_path))
-            verification = faiss.read_index(str(temporary_path))
-            self._validate_index(verification)
-            expected_ids = {
-                int(value) for value in faiss.vector_to_array(index.id_map).tolist()
-            }
-            actual_ids = {
-                int(value)
-                for value in faiss.vector_to_array(verification.id_map).tolist()
-            }
-            if expected_ids != actual_ids or int(index.ntotal) != int(
-                verification.ntotal
-            ):
-                raise IndexIntegrityError("FAISS 临时索引校验失败")
-            os.replace(temporary_path, self.index_path)
-        finally:
-            temporary_path.unlink(missing_ok=True)
 
 def _validate_vector_ids(vector_ids: Sequence[int]) -> list[int]:
     ids = list(vector_ids)
     if any(not isinstance(value, (int, np.integer)) or int(value) < 0 for value in ids):
         raise ValueError("vector_id 必须是非负整数")
     return [int(value) for value in ids]
+
 
 def _as_float32_matrix(
     vectors: Sequence[Sequence[float]] | np.ndarray,

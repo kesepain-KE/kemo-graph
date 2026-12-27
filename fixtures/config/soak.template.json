@@ -1,0 +1,12 @@
+{
+  "_note": "72h soak template. Not started by this task. Run only as a managed 72h job with --allow-72h; thresholds marked null require confirmation before claiming a pass.",
+  "duration_seconds": 259200,
+  "interval_seconds": 60,
+  "output_dir_interval_seconds": 60,
+  "warmup_seconds": 300,
+  "max_rss_slope_bytes_per_hour": null,
+  "max_rss_growth_bytes": null,
+  "max_disk_growth_bytes": null,
+  "qdrant_url": "http://172.31.242.173:56335",
+  "pg_dsn": "postgresql://kemo_test@127.0.0.1:55433/kemo_graph_test"
+}

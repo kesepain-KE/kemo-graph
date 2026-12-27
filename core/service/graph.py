@@ -1,12 +1,12 @@
 from __future__ import annotations
-from core.storage import connect_graph, connect_sources
+from core.storage import initialize_databases
+from core.storage.facts import binding_facts, record_fact
 
 from datetime import datetime, timezone
 from typing import Any
 from core.storage import connect_graph, connect_rag, connect_sources
 from core.graph.visualization import GraphDirection, get_neighborhood, get_visualization_meta, list_visualization_edges, list_visualization_nodes
 from core.documents.errors import DocumentNotFoundError
-from core.ingest import Ingestor
 from core.storage import get_knowledge_base_lock
 from core.retrieval.cache.store import clear_search_cache_after_mutation
 from core.rag import RAGEngine
@@ -17,6 +17,13 @@ from core.common import parse_json_list as _parse_json_list
 from core.service.context import ServiceContext
 from core.graph.meta import refresh_graph_meta
 from core.graph.tool_store import add_entity, add_relation, get_entity
+
+def _source_dates(source):
+    return {
+        "source_record_created_at": source["created_at"] if source else None,
+        "source_record_updated_at": source["updated_at"] if source else None,
+    }
+
 
 class GraphService:
     def __init__(self, context: ServiceContext) -> None:
@@ -30,15 +37,19 @@ class GraphService:
         tags: list[str] | None = None,
         source_id: str = "manual",
         content_hash: str = "manual",
+        temporal: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """创建带来源绑定的独立节点，不自动调用模型或合并同名节点。"""
 
+        self.context._require_writable()
         owner = self.context
         lock = get_knowledge_base_lock(owner.data_dir)
         if not lock.acquire(blocking=False):
             raise DocumentContentConflictError("图谱正在构建或修改，请稍后创建节点")
         try:
             owner._require_available("graph")
+            if temporal is not None and owner._factory is None and not owner.paths.read_only:
+                initialize_databases(owner.data_dir, owner.settings)
             connection = connect_graph(owner.paths)
             try:
                 with connection:
@@ -49,6 +60,9 @@ class GraphService:
                         source_id=source_id, content_hash=content_hash,
                     )
                     node = get_entity(connection, node_id)
+                    if temporal is not None:
+                        node["fact"] = record_fact(connection, kind="node", subject_id=node_id,
+                                                   source_id=source_id.strip(), **temporal)
             finally:
                 connection.close()
             refresh_graph_meta(owner, changed=True)
@@ -64,15 +78,19 @@ class GraphService:
         evidence_weight: float,
         source_id: str = "manual",
         content_hash: str = "manual",
+        temporal: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """按关系三元组去重，更新同来源证据并重算当前最大权重。"""
 
+        self.context._require_writable()
         owner = self.context
         lock = get_knowledge_base_lock(owner.data_dir)
         if not lock.acquire(blocking=False):
             raise DocumentContentConflictError("图谱正在构建或修改，请稍后创建关系")
         try:
             owner._require_available("graph")
+            if temporal is not None and owner._factory is None and not owner.paths.read_only:
+                initialize_databases(owner.data_dir, owner.settings)
             connection = connect_graph(owner.paths)
             try:
                 with connection:
@@ -99,6 +117,9 @@ class GraphService:
                         (edge_id,),
                     ).fetchone()
                     result = _relation_row(edge)
+                    if temporal is not None:
+                        result["fact"] = record_fact(connection, kind="edge", subject_id=edge_id,
+                                                     source_id=source_id.strip(), **temporal)
             finally:
                 connection.close()
             refresh_graph_meta(owner, changed=True)
@@ -113,6 +134,7 @@ class GraphService:
         owner._require_available("graph")
         graph_connection = connect_graph(owner.paths)
         try:
+            graph_connection.execute("BEGIN")
             node = graph_connection.execute(
                 """
                 SELECT node_id, keyword, summary, aliases, tags, weight,
@@ -123,6 +145,7 @@ class GraphService:
             ).fetchone()
             if node is None:
                 raise DocumentNotFoundError(f"节点不存在：{node_id}")
+            facts = binding_facts(graph_connection, "node", node_id)
             bindings = graph_connection.execute(
                 """
                 SELECT source_id, content_hash, evidence_weight, evidence
@@ -163,6 +186,7 @@ class GraphService:
                     for row in source_connection.execute(
                         f"""
                         SELECT source_id, original_path, library_path, relative_path, content_hash,
+                               created_at, updated_at,
                                origin_hash, graph_status, rag_status, exists_status
                         FROM sources WHERE source_id IN ({placeholders})
                         """,
@@ -185,6 +209,8 @@ class GraphService:
             "sources": [
                 {
                     "source_id": binding["source_id"],
+                    "fact": facts.get(binding["source_id"]),
+                    **_source_dates(source_by_id.get(binding["source_id"])),
                     "content_hash": binding["content_hash"],
                     "evidence_weight": float(binding["evidence_weight"] or 0.0),
                     "evidence": binding["evidence"],
@@ -248,6 +274,7 @@ class GraphService:
     ) -> dict[str, Any]:
         from core.rag import RAGEngine
 
+        self.context._require_writable()
         owner = self.context
         lock = get_knowledge_base_lock(owner.data_dir)
         if not lock.acquire(blocking=False):
@@ -291,6 +318,7 @@ class GraphService:
         owner._require_available("graph")
         graph_connection = connect_graph(owner.paths)
         try:
+            graph_connection.execute("BEGIN")
             edge = graph_connection.execute(
                 """
                 SELECT e.edge_id, e.source_node_id, sn.keyword AS source_keyword,
@@ -305,6 +333,7 @@ class GraphService:
             ).fetchone()
             if edge is None:
                 raise DocumentNotFoundError(f"关系不存在：{edge_id}")
+            facts = binding_facts(graph_connection, "edge", edge_id)
             evidence_rows = graph_connection.execute(
                 """
                 SELECT source_id, content_hash, evidence_weight
@@ -325,7 +354,7 @@ class GraphService:
                     str(row["source_id"]): row
                     for row in source_connection.execute(
                         f"""
-                        SELECT source_id, original_path, relative_path, origin_hash,
+                        SELECT source_id, original_path, relative_path, origin_hash, created_at, updated_at,
                                graph_status, rag_status, exists_status
                         FROM sources WHERE source_id IN ({placeholders})
                         """,
@@ -339,6 +368,8 @@ class GraphService:
         result["sources"] = [
             {
                 "source_id": evidence["source_id"],
+                "fact": facts.get(evidence["source_id"]),
+                **_source_dates(source_by_id.get(evidence["source_id"])),
                 "content_hash": evidence["content_hash"],
                 "evidence_weight": float(evidence["evidence_weight"] or 0.0),
                 "original_path": (
@@ -547,6 +578,7 @@ class GraphService:
     def delete_relation(self, edge_id: str) -> dict[str, Any]:
         """删除关系及其全部证据，并使群组总结和搜索缓存失效。"""
 
+        self.context._require_writable()
         self.context._require_available("graph")
         graph_connection = connect_graph(self.context.paths)
         try:
@@ -621,12 +653,9 @@ class GraphService:
 
     def delete_node(self, node_id: str) -> dict[str, Any]:
         """删除指定节点，按 06 文档规则执行级联操作。"""
+        self.context._require_writable()
         self.context._require_available("graph")
-        with Ingestor(
-            data_dir=self.context.data_dir,
-            external_dir=self.context.external_dir,
-            settings=self.context.settings,
-        )._write_lock:
+        with self.context._new_ingestor()._write_lock:
             result = self._execute_node_deletion(node_id)
         self.context._log_event(
             "delete_node",
@@ -689,11 +718,7 @@ class GraphService:
             and str(binding["source_id"]) in source_by_id
         ]
 
-        ingestor = Ingestor(
-            data_dir=self.context.data_dir,
-            external_dir=self.context.external_dir,
-            settings=self.context.settings,
-        )
+        ingestor = self.context._new_ingestor()
         deleted_files: list[str] = []
         for source_id in isolated_source_ids:
             deletion = ingestor.delete_document(source_id)

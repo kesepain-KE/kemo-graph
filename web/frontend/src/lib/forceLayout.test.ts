@@ -44,6 +44,21 @@ describe("force layout", () => {
     expect(computeInitialLayout([])).toEqual([]);
   });
 
+  it("handles 150,000 nodes without throwing RangeError from argument spreading", () => {
+    const massive: GraphNode[] = Array.from({ length: 150_000 }, (_, index) => ({
+      node_id: `m-${index}`,
+      keyword: `M${index}`,
+      summary: "",
+      aliases: [],
+      tags: [],
+      ref_count: (index % 10) + 1,
+    }));
+    const positioned = computeInitialLayout(massive, 1);
+    expect(positioned).toHaveLength(150_000);
+    expect(Number.isFinite(positioned[0].x)).toBe(true);
+    expect(Number.isFinite(positioned[149_999].y)).toBe(true);
+  });
+
   it("keeps rendered node circles from touching after layout", () => {
     const positioned = computeForceLayout(nodes, edges, 40);
     for (let left = 0; left < positioned.length; left += 1) {

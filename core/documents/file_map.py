@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
 import os
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,20 @@ class FileMapStore:
     def from_config(cls, settings: AppConfig | None = None) -> "FileMapStore":
         active_settings = settings or load_config()
         return cls(active_settings.resolve_external_dir() / "file_map.json")
+
+    @classmethod
+    def load_existing(cls, file_path: Path | str) -> list[FileMapping]:
+        """读取已有映射而不创建目录或 ``file_map.json``。"""
+        store = cls.__new__(cls)
+        store.file_path = Path(file_path)
+        try:
+            info = store.file_path.lstat()
+        except FileNotFoundError:
+            return []
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            raise FileMapError("映射表必须是独立的普通文件")
+        return store.list()
 
     def list(self) -> list[FileMapping]:
         """返回所有映射，保持文件中的顺序。"""

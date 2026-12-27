@@ -122,7 +122,10 @@ def _char_ranges_to_spans(
     for char_start, char_end in ranges:
         token_start = bisect.bisect_left(token_starts, char_start)
         token_end = bisect.bisect_left(token_starts, char_end)
-        content = text[char_start:char_end].strip()
+        raw = text[char_start:char_end]
+        content = raw.strip()
+        char_start += len(raw) - len(raw.lstrip())
+        char_end = char_start + len(content)
         if content and token_end > token_start:
             spans.append(
                 _ChunkSpan(
@@ -130,6 +133,8 @@ def _char_ranges_to_spans(
                     granularity="medium",
                     token_start=token_start,
                     token_end=token_end,
+                    char_start=char_start,
+                    char_end=char_end,
                 )
             )
     return spans
@@ -150,6 +155,8 @@ def _span_from_token_range(
         granularity=granularity,
         token_start=token_start,
         token_end=token_end,
+        char_start=char_start,
+        char_end=char_end,
     )
 
 def _chunk_spans(
@@ -182,6 +189,8 @@ def _chunk_spans(
                     granularity=granularity,
                     token_start=token_start,
                     token_end=token_end,
+                    char_start=char_start,
+                    char_end=char_end,
                 )
             )
         if token_end == len(token_matches):

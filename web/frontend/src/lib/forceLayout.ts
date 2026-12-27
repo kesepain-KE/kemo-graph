@@ -129,11 +129,14 @@ export function computeInitialLayout(
   nodeScale = 1,
 ): PositionedNode[] {
   if (nodes.length === 0) return [];
-  const collisionRadii = new Float32Array(
-    nodes.map((node) => graphNodeCollisionRadius(node.ref_count, nodeScale)),
-  );
+  const collisionRadii = new Float32Array(nodes.length);
+  let maxRadius = 1;
+  for (let index = 0; index < nodes.length; index += 1) {
+    const radius = graphNodeCollisionRadius(nodes[index].ref_count, nodeScale);
+    collisionRadii[index] = radius;
+    if (radius > maxRadius) maxRadius = radius;
+  }
   const world = calculateLayoutWorld(collisionRadii);
-  const maxRadius = Math.max(...collisionRadii);
   const radiusX = Math.max(1, world.width / 2 - maxRadius - 12);
   const radiusY = Math.max(1, world.height / 2 - maxRadius - 12);
   const goldenAngle = Math.PI * (3 - Math.sqrt(5));

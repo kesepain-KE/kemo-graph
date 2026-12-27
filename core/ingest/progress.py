@@ -1,10 +1,14 @@
 from __future__ import annotations
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 from core.storage import connect_sources
+from core.storage.contracts.repository import Step
+from core.documents.errors import IngestError
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
 
 def start_build(paths, source_id: str, pipeline: str, content_hash: str) -> None:
     connection = connect_sources(paths)
@@ -64,6 +68,65 @@ def finish_build(paths, source_id: str, pipeline: str, error: str | None = None)
             )
     finally:
         connection.close()
+
+
+def _build_hash(sources, source_id: str, pipeline: str) -> str:
+    if pipeline not in {"graph", "rag"}:
+        raise IngestError(f"无效的构建管线：{pipeline}")
+    source = sources.get(source_id)
+    if source is None:
+        raise IngestError(f"来源不存在：{source_id}")
+    return source.content_hash
+
+
+def _processing_step(sources, source_id: str, pipeline: str) -> Step:
+    digest = _build_hash(sources, source_id, pipeline)
+    rows = sorted(
+        (step for step in sources.steps((source_id,)) if step.pipeline == pipeline),
+        key=lambda step: step.position,
+    )
+    if not rows:
+        raise IngestError("构建进度不存在")
+    if any(row.position != i for i, row in enumerate(rows)):
+        raise IngestError("构建进度位置不连续")
+    if rows[-1].status != "processing" or any(row.status != "completed" for row in rows[:-1]):
+        raise IngestError("构建进度必须恰好有一个当前 processing 步骤")
+    if any(row.content_hash != digest for row in rows):
+        raise IngestError("构建进度内容哈希与来源不一致")
+    return rows[-1]
+
+
+def start_repository_build(factory, source_id: str, pipeline: str, content_hash: str) -> None:
+    with factory.write(frozenset({"sources"})) as tx:
+        if _build_hash(tx.sources, source_id, pipeline) != content_hash:
+            raise IngestError("构建进度内容哈希与来源不一致")
+        tx.sources.progress(Step(
+            source_id=source_id, pipeline=pipeline, position=0, step="read", label="读取处理稿",
+            content_hash=content_hash, status="processing", started_at=_now(),
+        ), reset=True)
+        factory.publish()
+
+
+def advance_repository_build(factory, source_id: str, pipeline: str, step: str, label: str) -> None:
+    with factory.write(frozenset({"sources"})) as tx:
+        prev = _processing_step(tx.sources, source_id, pipeline)
+        now = _now()
+        tx.sources.progress(replace(prev, status="completed", finished_at=now))
+        tx.sources.progress(Step(
+            source_id=source_id, pipeline=pipeline, position=prev.position + 1, step=step,
+            label=label, content_hash=prev.content_hash, status="processing", started_at=now,
+        ))
+        factory.publish()
+
+
+def finish_repository_build(factory, source_id: str, pipeline: str, error: str | None = None) -> None:
+    with factory.write(frozenset({"sources"})) as tx:
+        prev = _processing_step(tx.sources, source_id, pipeline)
+        tx.sources.progress(replace(
+            prev, status="failed" if error is not None else "completed", error=error, finished_at=_now(),
+        ))
+        factory.publish()
+
 
 def read_builds(connection, source_ids: list[str]) -> dict[str, dict[str, Any]]:
     if not source_ids:

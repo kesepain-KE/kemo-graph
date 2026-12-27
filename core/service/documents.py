@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any, Sequence
 from core.documents.conversion import DocumentConversionError, import_document as convert_document
 from core.ingest.progress import read_builds
+from core.ingest.scan import original_stamp, save_original_stamps
 from core.storage import connect_sources
+from core.storage.contracts import StorageError
 from core.documents import FileMapError
-from core.ingest import Ingestor
 from core.storage import get_knowledge_base_lock
 from core.retrieval import SearchCacheCleanupError
 from core.retrieval.cache.store import clear_search_cache_after_mutation
@@ -370,6 +371,7 @@ class DocumentService:
     def update_document_content(
         self, source_id: str, content: str, *, expected_content_hash: str | None = None,
     ) -> dict[str, Any]:
+        self.context._require_writable()
         from core.documents.library import update_content
         return update_content(self, source_id, content, expected_content_hash)
 
@@ -383,6 +385,7 @@ class DocumentService:
     ) -> dict[str, Any]:
         """安全转换任意受支持文件、注册来源，并可立即执行整理。"""
 
+        self.context._require_writable()
         started_at = time.perf_counter()
         try:
             source = _resolve_import_source(source_path)
@@ -419,18 +422,29 @@ class DocumentService:
             identity = str(original)
 
             original_previous = original.read_bytes() if original.exists() else None
-            ingestor = Ingestor(
-                data_dir=self.context.data_dir,
-                external_dir=self.context.external_dir,
-                settings=self.context.settings,
-            )
+            ingestor = self.context._new_ingestor()
+            factory = self.context._factory
             try:
-                existing_mapping = ingestor.file_map.get_by_original(identity)
-                markdown_relative_path = (
-                    existing_mapping.markdown_path
-                    if existing_mapping is not None
-                    else _stable_markdown_name(source.name, identity)
-                )
+                if factory is None:
+                    existing_mapping = ingestor.file_map.get_by_original(identity)
+                    markdown_relative_path = (
+                        existing_mapping.markdown_path
+                        if existing_mapping is not None
+                        else _stable_markdown_name(source.name, identity)
+                    )
+                else:
+                    from core.storage.contracts.repository import Mapping as FileMappingRow
+                    existing_mappings = list(
+                        factory.files.mapping(original=identity)
+                    )
+                    existing_mapping = (
+                        existing_mappings[0] if existing_mappings else None
+                    )
+                    markdown_relative_path = (
+                        existing_mapping.relative
+                        if existing_mapping is not None
+                        else _stable_markdown_name(source.name, identity)
+                    )
                 destination = _safe_markdown_destination(
                     self.context.external_dir,
                     markdown_relative_path,
@@ -438,7 +452,11 @@ class DocumentService:
                 previous_bytes = (
                     destination.read_bytes() if destination.exists() else None
                 )
-                file_map_previous = ingestor.file_map.file_path.read_bytes()
+                file_map_previous = (
+                    ingestor.file_map.file_path.read_bytes()
+                    if factory is None
+                    else None
+                )
                 try:
                     with _stable_import_snapshot(
                         source,
@@ -458,6 +476,7 @@ class DocumentService:
                             if original_previous is not None and hashlib.sha256(original_previous).hexdigest() != origin_hash:
                                 raise DocumentContentConflictError("同名原文件已存在，请重命名后导入")
                             _write_bytes_atomic(original, snapshot.path.read_bytes())
+                        stamp = original_stamp(original.stat())
                         conversion = convert_document(
                             snapshot.path,
                             self.context.external_dir,
@@ -473,17 +492,46 @@ class DocumentService:
                         f"file={source.name}, format={conversion['format']}",
                         _elapsed_ms(started_at),
                     )
-                    ingestor.file_map.upsert(identity, markdown_relative_path)
-                    ingestor.scan_sources()
+                    if factory is None:
+                        ingestor.file_map.upsert(identity, markdown_relative_path)
+                    else:
+                        factory.files.update_map([
+                            FileMappingRow(
+                                original=identity,
+                                relative=markdown_relative_path,
+                            )
+                        ])
+                    ingestor.scan_sources(paths=[markdown_relative_path])
                 except Exception:
                     _restore_import_destination(destination, previous_bytes)
                     if original_previous is not None and source != original:
                         _write_bytes_atomic(original, original_previous)
-                    _write_bytes_atomic(
-                        ingestor.file_map.file_path,
-                        file_map_previous,
-                    )
+                    if factory is None:
+                        _write_bytes_atomic(
+                            ingestor.file_map.file_path,
+                            file_map_previous,
+                        )
+                    elif existing_mapping is None:
+                        factory.files.update_map(
+                            [],
+                            remove=[markdown_relative_path],
+                        )
+                    else:
+                        factory.files.update_map([
+                            FileMappingRow(
+                                original=existing_mapping.original,
+                                relative=existing_mapping.relative,
+                            )
+                        ])
                     raise
+            except StorageError as exc:
+                self.context._log_event(
+                    "document_import_failed",
+                    f"file={source.name}, error={type(exc).__name__}",
+                    _elapsed_ms(started_at),
+                    level="ERROR",
+                )
+                raise
             except (DocumentImportError, DocumentConversionError, FileMapError) as exc:
                 self.context._log_event(
                     "document_import_failed",
@@ -526,6 +574,7 @@ class DocumentService:
                         source_id,
                     ),
                 )
+                save_original_stamps(source_connection, [(stamp, origin_hash, source_id)])
                 source_connection.commit()
             finally:
                 source_connection.close()
@@ -543,6 +592,8 @@ class DocumentService:
                     )
                     if ingest_status == "failed":
                         ingest_error = _ingest_error_summary(ingest_result)
+                except (StorageError, DocumentContentConflictError):
+                    raise
                 except Exception as exc:
                     ingest_status = "failed"
                     ingest_error = f"{type(exc).__name__}: {str(exc)[:240]}"
@@ -574,6 +625,7 @@ class DocumentService:
         return result
 
     def upload_file(self, content: str, filename: str) -> dict[str, Any]:
+        self.context._require_writable()
         from core.documents.library import validate_name
         name = validate_name(filename)
         if not Path(name).suffix:
@@ -593,24 +645,27 @@ class DocumentService:
         force: bool = False,
         failed_only: bool = False,
     ) -> dict[str, Any]:
+        self.context._require_writable()
         from core.maintenance.library import build_paths
         if paths is None and not failed_only:
-            build_paths(self, "")
+            build_paths(self, "", metadata_first=not force)
         elif paths is not None:
             normalized = []
             for path in paths:
                 path = str(path)
                 original = self.context.external_dir.parent / "originals" / path
-                if original.exists():
+                if not Path(path).is_absolute() and original.exists():
                     normalized.extend(build_paths(self, path))
                 else:
                     normalized.append(path)
             paths = normalized
-        return Ingestor(
-            data_dir=self.context.data_dir,
-            external_dir=self.context.external_dir,
-            settings=self.context.settings,
-        ).ingest(paths=paths, mode=mode, retry_failed=retry_failed, force=force, failed_only=failed_only)
+        return self.context._new_ingestor().ingest(
+            paths=paths,
+            mode=mode,
+            retry_failed=retry_failed,
+            force=force,
+            failed_only=failed_only,
+        )
 
     def sync_sources(
         self,
@@ -620,6 +675,7 @@ class DocumentService:
     ) -> dict[str, Any]:
         """同步上游表记录；kemo-graph 只维护派生 Markdown、Graph 与 RAG。"""
 
+        self.context._require_writable()
         from core.maintenance.source_sync import sync_external_sources
 
         return sync_external_sources(
@@ -651,22 +707,21 @@ class DocumentService:
     def delete_synced_sources(self, source_uris: Sequence[str]) -> dict[str, Any]:
         """按稳定 URI 删除外部派生数据，保留上游权威来源。"""
 
+        self.context._require_writable()
         from core.maintenance.source_sync import delete_external_sources
 
         return delete_external_sources(self, source_uris)
 
     def delete_document(self, source_id: str) -> dict[str, Any]:
+        self.context._require_writable()
         self.context._require_initialized()
-        result = Ingestor(
-            data_dir=self.context.data_dir,
-            external_dir=self.context.external_dir,
-            settings=self.context.settings,
-        ).delete_document(source_id)
+        result = self.context._new_ingestor().delete_document(source_id)
         return clear_search_cache_after_mutation(self, result)
 
     def delete_documents(self, source_ids: Sequence[str]) -> dict[str, Any]:
         """逐一精确删除活动文档，并以结构化结果报告部分失败。"""
 
+        self.context._require_writable()
         self.context._require_initialized()
         if isinstance(source_ids, (str, bytes)):
             raise TypeError("source_ids 必须是字符串数组")
@@ -684,17 +739,15 @@ class DocumentService:
         if len(normalized) > 1000:
             raise ValueError("单次最多删除 1000 篇文档")
 
-        ingestor = Ingestor(
-            data_dir=self.context.data_dir,
-            external_dir=self.context.external_dir,
-            settings=self.context.settings,
-        )
+        ingestor = self.context._new_ingestor()
         deleted: list[dict[str, Any]] = []
         failures: list[dict[str, str]] = []
         with ingestor._write_lock:
             for source_id in normalized:
                 try:
                     deleted.append(ingestor.delete_document(source_id))
+                except (StorageError, DocumentContentConflictError):
+                    raise
                 except Exception as exc:
                     failures.append(
                         {
@@ -721,6 +774,7 @@ class DocumentService:
     def delete_all_documents(self, directory: str | None = None) -> dict[str, Any]:
         """删除当前知识库内的全部活动文档，不跨越 Store 边界。"""
 
+        self.context._require_writable()
         self.context._require_initialized()
         where_sql, parameters = _document_filters(
             status="active",

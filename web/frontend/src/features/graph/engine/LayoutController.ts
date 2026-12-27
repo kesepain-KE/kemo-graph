@@ -5,7 +5,10 @@ import {
   writeLayoutPositions,
 } from "../data/GraphPositionCache";
 import type { GraphPerformanceMode } from "./GraphRenderer";
-import { resolvePositionCollisions } from "./collision";
+import {
+  checkPositionOverlaps,
+  resolvePositionCollisions,
+} from "./collision";
 import {
   WebGpuLayout,
   type WebGpuGraphInput,
@@ -76,12 +79,17 @@ export class LayoutController {
     const cached = await readLayoutPositions(cacheKey, this.nodeIds).catch(() => null);
     if (generation !== this.generation) return;
     this.positions = cached ?? positionsFromNodes(nodes);
-    resolvePositionCollisions(
-      this.positions,
-      graphData.collisionRadii,
-      graphData.world,
-      12,
-    );
+    const shouldResolveInitialCollisions = cached === null
+      || checkPositionOverlaps(this.positions, graphData.collisionRadii, graphData.world).overlaps > 0;
+    if (shouldResolveInitialCollisions) {
+      const initialPasses = nodes.length > 2000 ? 3 : 12;
+      resolvePositionCollisions(
+        this.positions,
+        graphData.collisionRadii,
+        graphData.world,
+        initialPasses,
+      );
+    }
     this.onPositions(this.nodeIds, this.positions.slice());
 
     if (nodes.length === 0) {

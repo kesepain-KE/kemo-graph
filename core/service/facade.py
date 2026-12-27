@@ -7,18 +7,23 @@ from core.maintenance.rebuild import ProgressCallback
 from core.service.context import ServiceContext
 from core.service.documents import DocumentService
 from core.service.graph import GraphService
+from core.service.facts import FactService
 from core.service.retrieval import RetrievalService
 from core.service.maintenance import MaintenanceService
 
 class KnowledgeBaseService:
-    def __init__(self, *, settings: AppConfig | None = None, data_dir: Path | str | None = None, external_dir: Path | str | None = None, config_path: Path | str | None = None) -> None:
-        self.context = ServiceContext(settings=settings, data_dir=data_dir, external_dir=external_dir, config_path=config_path)
+    def __init__(self, *, settings: AppConfig | None = None, data_dir: Path | str | None = None, external_dir: Path | str | None = None, config_path: Path | str | None = None, factory: Any | None = None) -> None:
+        self.context = ServiceContext(settings=settings, data_dir=data_dir, external_dir=external_dir, config_path=config_path, factory=factory)
         self.documents = DocumentService(self.context)
         self.graph = GraphService(self.context)
+        self.facts = FactService(self.context)
         self.retrieval = RetrievalService(self.context)
         self.maintenance = MaintenanceService(self.context)
         self.context.documents = self.documents
         self.context.retrieval = self.retrieval
+
+    def close(self) -> None:
+        self.context.close()
 
 
     @property

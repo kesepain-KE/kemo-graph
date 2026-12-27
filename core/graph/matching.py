@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 import sqlite3
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -9,6 +10,9 @@ from rapidfuzz.fuzz import ratio
 from core.common.normalization import norm_key
 from core.graph.entity import Entity
 from core.graph.index import NodeMatcher
+from core.graph.repository import GraphRead, RepositoryRows
+from core.storage.contracts.repository import Node
+from core.settings.schema import GraphTraversalConfig
 from core.documents import QueryPlan
 from core.graph.models import _EntityKeys, _MatchedNode, _Node, _NodeKeys
 from core.graph.errors import GraphIntegrityError, GraphQueryError
@@ -26,57 +30,119 @@ def _get_neighbors_batch(
     node_ids: list[str],
     direction: str,
 ) -> dict[str, list[tuple[_Node, dict[str, Any], str]]]:
-    by_node: dict[str, list[tuple[_Node, dict[str, Any], str]]] = {
-        node_id: [] for node_id in node_ids
-    }
-    if not node_ids:
-        return by_node
-    chunk_size = 400
-    for start in range(0, len(node_ids), chunk_size):
-        chunk = tuple(node_ids[start : start + chunk_size])
-        placeholders = ",".join("?" for _ in chunk)
-        if direction in {"forward", "both"}:
-            rows = connection.execute(
-                f"""
-                SELECT
-                    e.edge_id, e.source_node_id, e.relation, e.target_node_id,
-                    e.weight, e.support_count,
-                    n.node_id, n.keyword, n.summary, n.aliases, n.tags,
-                    n.weight, n.ref_count
-                FROM edges e
-                JOIN nodes n ON n.node_id = e.target_node_id
-                WHERE e.source_node_id IN ({placeholders})
-                ORDER BY e.source_node_id, e.edge_id
-                """,
-                chunk,
-            ).fetchall()
-            for row in rows:
-                by_node[str(row["source_node_id"])].append(
-                    (_node_from_row(row), _edge_from_row(row), "forward")
-                )
-        if direction in {"backward", "both"}:
-            rows = connection.execute(
-                f"""
-                SELECT
-                    e.edge_id, e.source_node_id, e.relation, e.target_node_id,
-                    e.weight, e.support_count,
-                    n.node_id, n.keyword, n.summary, n.aliases, n.tags,
-                    n.weight, n.ref_count
-                FROM edges e
-                JOIN nodes n ON n.node_id = e.source_node_id
-                WHERE e.target_node_id IN ({placeholders})
-                ORDER BY e.target_node_id, e.edge_id
-                """,
-                chunk,
-            ).fetchall()
-            for row in rows:
-                by_node[str(row["target_node_id"])].append(
-                    (_node_from_row(row), _edge_from_row(row), "backward")
-                )
-    return by_node
+    """旧私有调用的单跳兼容入口；共享标准档读取上限，不恢复无限邻居。"""
+    result = {node_id: [] for node_id in node_ids}
+    if not result:
+        return result
+    budget = GraphTraversalConfig().budget
+    remaining = min(budget.max_edges, budget.max_nodes - len(result), budget.context_tokens)
+    degree: Counter[str] = Counter()
+    validity = _validity_expression(connection)
+    for node_id in result:
+        if remaining <= 0:
+            break
+        batch, examined = _read_neighbor_window(
+            connection, node_id, direction, limit=min(remaining, budget.per_node),
+            query="", degree=degree, validity=validity,
+        )
+        result[node_id] = batch
+        remaining -= examined
+    return result
 
 
-def _node_from_row(row: sqlite3.Row) -> _Node:
+def _read_neighbor_window(
+    connection: GraphRead,
+    node_id: str,
+    direction: str,
+    *,
+    limit: int,
+    query: str,
+    degree: Counter[str],
+    validity: str | None,
+) -> tuple[list[tuple[_Node, dict[str, Any], str]], int]:
+    """每次只读取一个锚点的有界窗口。先索引寻址，再在窗口内打分。"""
+    rows: list[tuple[sqlite3.Row | dict, str]] = []
+    examined = 0
+
+    def read(side: str, size: int, after=None):
+        nonlocal examined
+        if size <= 0:
+            return None
+        if isinstance(connection, RepositoryRows):
+            items, count, last = connection.window(node_id, side, size, after)
+            rows.extend(items)
+            examined += count
+            return last
+        src, dst = ("source", "target") if side == "forward" else ("target", "source")
+        seek = "AND e.rowid > ?" if after is not None else ""
+        params = (node_id, after, size) if after is not None else (node_id, size)
+        # Lite 的单列端点索引隐含 rowid 顺序。直接按权重/edge_id 排序会扫描整个 hub。
+        cursor = connection.execute(
+            f"""
+            SELECT e.rowid AS position, e.edge_id, e.source_node_id, e.relation,
+                   e.target_node_id, v.weight AS edge_weight, v.support_count,
+                   {validity} AS is_current,
+                   n.node_id, n.keyword, n.summary, n.aliases, n.tags, n.weight, n.ref_count
+            FROM main.edges AS e INDEXED BY idx_edges_{src}
+            LEFT JOIN edges AS v ON v.rowid = e.rowid
+            LEFT JOIN nodes AS n ON n.node_id = v.{dst}_node_id
+            WHERE e.{src}_node_id = ? {seek}
+            ORDER BY e.rowid LIMIT ?
+            """,
+            params,
+        )
+        before = len(rows)
+        rows.extend((row, side) for row in cursor)
+        examined += len(rows) - before
+        return rows[-1][0]["position"] if len(rows) > before else None
+
+    if direction == "both":
+        first = (limit + 1) // 2
+        last = read("forward", first)
+        full = examined == first
+        read("backward", limit - examined)
+        if full and last is not None:
+            read("forward", limit - examined, last)
+    else:
+        read(direction, limit)
+
+    # 被投影屏蔽的行占用读取窗口，但不能参与排序、计度或路径生成。
+    rows = [(row, side) for row, side in rows if row["node_id"] is not None]
+    # 不为打分执行全度数 COUNT；使用本次遍历已观察到的邻接次数。
+    degree.update(row["node_id"] for row, _ in rows)
+    degree[node_id] += len(rows)
+    normalized = query.casefold()
+
+    def priority(item: tuple[sqlite3.Row | dict, str]) -> tuple:
+        row, side = item
+        relevant = any(
+            term and term in normalized
+            for term in (row["keyword"].casefold(), row["relation"].casefold())
+        )
+        return (
+            -row["is_current"], -int(relevant), -float(row["edge_weight"] or 0),
+            -int(row["support_count"] or 0), degree[row["node_id"]],
+            side != "forward", row["edge_id"],
+        )
+
+    return [
+        (_node_from_row(row), _edge_from_row(row), side)
+        for row, side in sorted(rows, key=priority)
+    ], examined
+
+
+def _validity_expression(connection: sqlite3.Connection) -> str:
+    # 旧库没有有效期，created_at 绝不充当事实生效时间。
+    columns = {row["name"] for row in connection.execute("PRAGMA table_info(edges)")}
+    tests = []
+    if "valid_from" in columns:
+        tests.append("(e.valid_from IS NULL OR julianday(e.valid_from) <= julianday('now'))")
+    if "valid_until" in columns:
+        tests.append("(e.valid_until IS NULL OR julianday(e.valid_until) > julianday('now'))")
+    return "COALESCE(" + " AND ".join(tests) + ", 0)" if tests else "1"
+
+
+def _node_from_row(row: sqlite3.Row | dict) -> _Node:
     return _Node(
         node_id=row["node_id"],
         keyword=row["keyword"],
@@ -99,10 +165,10 @@ def _parse_string_array(value: str | None, field: str, node_id: str) -> list[str
     return parsed
 
 @lru_cache(maxsize=4)
-def _indexed_nodes(rows: tuple[sqlite3.Row, ...]):
+def _indexed_nodes(rows: tuple[sqlite3.Row | Node, ...]):
     # The immutable row snapshot is the cache key, so edits, transactions and
     # database replacement all invalidate without a separate mutation counter.
-    nodes = tuple(_node_from_row(row) for row in rows)
+    nodes = tuple(_node_from_row(vars(row) if isinstance(row, Node) else row) for row in rows)
     indexed = {node.node_id: (node, _node_keys(node)) for node in nodes}
     matcher = NodeMatcher((node_id, keys.terms) for node_id, (_, keys) in indexed.items())
     return indexed, matcher
@@ -228,107 +294,61 @@ def _matched_node_to_dict(item: _MatchedNode) -> dict[str, Any]:
         "match_score": item.match_score,
     }
 
-def _edge_from_row(row: sqlite3.Row) -> dict[str, Any]:
+def _edge_from_row(row: sqlite3.Row | dict) -> dict[str, Any]:
     return {
         "edge_id": row["edge_id"],
         "source_node_id": row["source_node_id"],
         "relation": row["relation"],
         "target_node_id": row["target_node_id"],
-        "weight": float(row["weight"]),
-        "support_count": int(row["support_count"]),
+        "weight": float(row["edge_weight"] or 0),
+        "support_count": int(row["support_count"] or 0),
     }
 
-def _build_relations(
-    connection: sqlite3.Connection,
-    edges: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    if not edges:
-        return []
-    node_ids = {
-        str(node_id)
-        for edge in edges
-        for node_id in (edge["source_node_id"], edge["target_node_id"])
-    }
-    keywords = _load_node_keywords(connection, node_ids)
-    return [
-        {
-            "text": (
-                f"{keywords[str(edge['source_node_id'])]}"
-                f"->[{edge['relation']}]->"
-                f"{keywords[str(edge['target_node_id'])]}"
-            ),
-            **edge,
-        }
-        for edge in edges
-    ]
-
-def _build_paths(
-    connection: sqlite3.Connection,
-    traces: list[dict[str, Any]],
-    *,
-    limit: int,
-) -> list[dict[str, Any]]:
-    # 直接一跳关系已由 relations 承载；paths 专注多跳链，避免前端重复。
-    multi_hop = [trace for trace in traces if len(trace["edges"]) >= 2]
-    if not multi_hop:
-        return []
-    node_ids = {
-        str(node_id)
-        for trace in multi_hop
-        for node_id in trace["node_ids"]
-    }
-    keywords = _load_node_keywords(connection, node_ids)
-    results: list[dict[str, Any]] = []
-    seen: set[tuple[str, ...]] = set()
-    for trace in multi_hop:
-        edges = list(trace["edges"])
-        directions = list(trace["directions"])
-        traversal_nodes = [str(node_id) for node_id in trace["node_ids"]]
-        if all(value == "backward" for value in directions):
-            # 整条链是逆向 BFS 时整体反转，文本仍保持数据库边的语义方向。
-            output_nodes = list(reversed(traversal_nodes))
-            output_edges = list(reversed(edges))
-            output_directions = ["forward"] * len(output_edges)
+def _format_path(trace: dict[str, Any], keywords: dict[str, str]) -> dict[str, Any]:
+    edges = list(trace["edges"])
+    directions = list(trace["directions"])
+    traversal_nodes = [str(node_id) for node_id in trace["node_ids"]]
+    if all(value == "backward" for value in directions):
+        # 整条链是逆向 BFS 时整体反转，文本仍保持数据库边的语义方向。
+        output_nodes = list(reversed(traversal_nodes))
+        output_edges = list(reversed(edges))
+        output_directions = ["forward"] * len(output_edges)
+    else:
+        output_nodes = traversal_nodes
+        output_edges = edges
+        output_directions = directions
+    edge_ids = tuple(str(edge["edge_id"]) for edge in output_edges)
+    text = keywords[output_nodes[0]]
+    for index, edge in enumerate(output_edges):
+        next_keyword = keywords[output_nodes[index + 1]]
+        if output_directions[index] == "backward":
+            text += f"<-[{edge['relation']}]<-{next_keyword}"
         else:
-            output_nodes = traversal_nodes
-            output_edges = edges
-            output_directions = directions
-        edge_ids = tuple(str(edge["edge_id"]) for edge in output_edges)
-        if edge_ids in seen:
-            continue
-        seen.add(edge_ids)
-        text = keywords[output_nodes[0]]
-        for index, edge in enumerate(output_edges):
-            next_keyword = keywords[output_nodes[index + 1]]
-            if output_directions[index] == "backward":
-                text += f"<-[{edge['relation']}]<-{next_keyword}"
-            else:
-                text += f"->[{edge['relation']}]->{next_keyword}"
-        results.append(
-            {
-                "text": text,
-                "node_ids": output_nodes,
-                "edge_ids": list(edge_ids),
-                "weight": min(float(edge["weight"]) for edge in output_edges),
-                "depth": len(output_edges),
-            }
-        )
-        if len(results) >= limit:
-            break
-    return results
+            text += f"->[{edge['relation']}]->{next_keyword}"
+    return {
+        "text": text,
+        "node_ids": output_nodes,
+        "edge_ids": list(edge_ids),
+        "weight": min(float(edge["weight"]) for edge in output_edges),
+        "depth": len(output_edges),
+    }
+
 
 def _load_node_keywords(
-    connection: sqlite3.Connection,
+    connection: GraphRead,
     node_ids: set[str],
 ) -> dict[str, str]:
     if not node_ids:
         return {}
-    placeholders = ",".join("?" for _ in node_ids)
-    rows = connection.execute(
-        f"SELECT node_id, keyword FROM nodes WHERE node_id IN ({placeholders})",
-        tuple(sorted(node_ids)),
-    ).fetchall()
-    keywords = {str(row["node_id"]): str(row["keyword"]) for row in rows}
+    if isinstance(connection, RepositoryRows):
+        keywords = {row.node_id: row.keyword for row in connection.nodes(sorted(node_ids))}
+    else:
+        placeholders = ",".join("?" for _ in node_ids)
+        rows = connection.execute(
+            f"SELECT node_id, keyword FROM nodes WHERE node_id IN ({placeholders})",
+            tuple(sorted(node_ids)),
+        ).fetchall()
+        keywords = {str(row["node_id"]): str(row["keyword"]) for row in rows}
     missing = node_ids - keywords.keys()
     if missing:
         raise GraphIntegrityError(

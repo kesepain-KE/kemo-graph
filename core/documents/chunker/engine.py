@@ -47,7 +47,16 @@ def document_chunks(
         raise TypeError("text 必须是字符串")
     if not text.strip():
         return []
-    active_settings = settings or load_config()
+    from core.documents.evidence import Sections
+
+    sections = Sections(text)
+    return [
+        sections.locate_chunk(spec)
+        for spec in _document_chunks(text, settings or load_config())
+    ]
+
+
+def _document_chunks(text: str, active_settings: AppConfig) -> list[DocumentChunk]:
     if active_settings.chunking_mode == "fixed":
         spans = _chunk_spans(
             text,
@@ -62,6 +71,8 @@ def document_chunks(
                 chunk_index=index,
                 token_start=span.token_start,
                 token_end=span.token_end,
+                char_start=span.char_start,
+                char_end=span.char_end,
             )
             for index, span in enumerate(spans)
         ]
@@ -87,6 +98,8 @@ def document_chunks(
                 chunk_index=index,
                 token_start=span.token_start,
                 token_end=span.token_end,
+                char_start=span.char_start,
+                char_end=span.char_end,
             )
             for index, span in enumerate(spans)
         ]
@@ -336,6 +349,8 @@ def _hierarchical_document_chunks(spans: list[_ChunkSpan]) -> list[DocumentChunk
             chunk_index=index,
             token_start=span.token_start,
             token_end=span.token_end,
+            char_start=span.char_start,
+            char_end=span.char_end,
         )
         for index, span in enumerate(ordered_spans)
     ]

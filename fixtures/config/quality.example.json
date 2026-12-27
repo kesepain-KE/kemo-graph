@@ -1,0 +1,9 @@
+{
+  "_note": "Statistical parameters are pending confirmation by the main agent. Null values deliberately produce status=pending_confirmation; no defaults are invented.",
+  "alpha": null,
+  "non_inferiority_margin": null,
+  "method": null,
+  "bootstrap_samples": 2000,
+  "seed": 20261225,
+  "metrics": ["recall@10", "ndcg@10"]
+}
