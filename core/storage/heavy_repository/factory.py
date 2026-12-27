@@ -135,6 +135,10 @@ class HeavyFactory(Factory):
         self._check_open()
         return self._maintenance
 
+    def bind_maintenance(self, *, ingest=None, refresh_page=None) -> None:
+        self._check_open()
+        self._maintenance.bind(ingest=ingest, refresh_page=refresh_page)
+
     @property
     def cache(self) -> HeavyCacheRepository:
         self._check_open()

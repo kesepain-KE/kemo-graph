@@ -296,9 +296,24 @@ class HeavyMaintenancePort:
         self._read_only = read_only or portable
         self._cancel, self._files_pending = cancel, files_pending
         self._ingest, self._refresh_page = ingest, refresh_page
+        self._bound = ingest is not None or refresh_page is not None
 
     def _control(self, deadline=None):
         return control.Control.start(self._ctx.settings, self._cancel, deadline)
+
+    def bind(self, *, ingest=None, refresh_page=None):
+        """绑定 Heavy 业务算法；绑定后不可替换，且只读端口永不接受写算法。"""
+        if self._read_only:
+            raise StorageError("Heavy 只读，禁止绑定维护业务算法")
+        if (getattr(self, "_bound", False) or getattr(self, "_ingest", None) is not None
+                or getattr(self, "_refresh_page", None) is not None):
+            raise StorageError("Heavy 维护业务算法已绑定")
+        if ingest is not None and not callable(ingest):
+            raise TypeError("ingest 必须可调用")
+        if refresh_page is not None and not callable(refresh_page):
+            raise TypeError("refresh_page 必须可调用")
+        self._ingest, self._refresh_page = ingest, refresh_page
+        self._bound = True
 
     def _idle(self):
         if self._files_pending and self._files_pending():
