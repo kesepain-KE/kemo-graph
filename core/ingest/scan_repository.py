@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from itertools import batched
+from core.common.batching import batched
 from pathlib import Path
 from uuid import uuid4
 

@@ -42,7 +42,10 @@ def _source(stack, path):
     if db.execute("PRAGMA journal_mode").fetchone()[0] == "wal":
         raise StorageError("请先通过 SQLite backup 生成独立、静止的非 WAL 副本")
     with path.open("rb") as stream:
-        return db, hashlib.file_digest(stream, "sha256").hexdigest()
+        checksum = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+        return db, checksum.hexdigest()
 
 
 def _columns(db, source, table):

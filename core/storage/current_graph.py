@@ -4,7 +4,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
-from itertools import batched
+from core.common.batching import batched
 import sqlite3
 
 from core.storage.connections import connect_graph

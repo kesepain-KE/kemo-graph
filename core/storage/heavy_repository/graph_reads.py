@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
-from itertools import batched
+from core.common.batching import batched
 from uuid import uuid4
 from typing import TypeVar
 

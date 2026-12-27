@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
-from itertools import batched
+from core.common.batching import batched
 import json
 from uuid import uuid4
 

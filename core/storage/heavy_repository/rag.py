@@ -6,7 +6,8 @@ from contextlib import ExitStack, closing
 from dataclasses import fields
 from hashlib import sha256
 from heapq import merge
-from itertools import batched, groupby, product
+from itertools import groupby, product
+from core.common.batching import batched
 import math
 from operator import itemgetter
 import re

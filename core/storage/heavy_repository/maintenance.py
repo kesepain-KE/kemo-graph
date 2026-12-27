@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from importlib import import_module
 import inspect
-from itertools import batched
+from core.common.batching import batched
 import json
 from pathlib import Path
 import shutil

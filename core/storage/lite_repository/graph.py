@@ -6,7 +6,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import ExitStack
 from dataclasses import fields
 from heapq import merge
-from itertools import batched
+from core.common.batching import batched
 import json
 from operator import itemgetter
 from typing import TYPE_CHECKING, TypeVar

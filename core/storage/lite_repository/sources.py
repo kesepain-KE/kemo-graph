@@ -5,7 +5,7 @@ from collections import defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import fields
 from importlib import import_module
-from itertools import batched
+from core.common.batching import batched
 import json
 from pathlib import Path
 import sqlite3

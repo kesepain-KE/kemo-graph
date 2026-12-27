@@ -4,7 +4,6 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
-import itertools
 import math
 import re
 from threading import get_ident
@@ -15,6 +14,7 @@ from psycopg.pq import TransactionStatus
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from core.settings import AppConfig
+from core.common.batching import batched as _batched
 from core.storage.contracts import RevisionChanged, Revisions, StorageError
 from core.storage.contracts.repository import Job, JobEvent, Scan, Source, Step
 
@@ -72,7 +72,7 @@ def remaining(deadline: float) -> float:
 
 
 def batched(values, size=400):
-    return itertools.batched(values, size)
+    return _batched(values, size)
 
 
 def check_expected(expected: Revisions | None, current: Revisions) -> None:

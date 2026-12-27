@@ -1,3 +1,7 @@
 # Optional: install alongside requirements.txt
 psycopg[binary,pool]>=3.3,<4
-qdrant-client>=1.21,<2
+
+# qdrant-client 1.20.1 is the newest compatible release for Python 3.10;
+# Python 3.12 and newer use the current 1.21+ line.
+qdrant-client==1.20.1; python_version < "3.11"
+qdrant-client>=1.21,<2; python_version >= "3.11"

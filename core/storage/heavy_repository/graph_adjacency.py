@@ -5,7 +5,8 @@ from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import fields
 from heapq import merge
-from itertools import batched, islice
+from itertools import islice
+from core.common.batching import batched
 from operator import itemgetter
 
 from core.storage.contracts.repository import (

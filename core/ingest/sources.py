@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Sequence
 from dataclasses import replace
-from itertools import batched
+from core.common.batching import batched
 from pathlib import Path
 from core.documents.evidence import source_text
 from core.settings import PROJECT_ROOT

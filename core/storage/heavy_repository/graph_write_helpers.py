@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, fields
-from itertools import batched
+from core.common.batching import batched
 import json
 
 from core.storage.contracts.repository import (

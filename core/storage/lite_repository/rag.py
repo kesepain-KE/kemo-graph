@@ -6,7 +6,8 @@ from dataclasses import fields, replace
 from functools import lru_cache
 from hashlib import sha256
 from heapq import merge
-from itertools import batched, groupby
+from itertools import groupby
+from core.common.batching import batched
 import json
 from operator import itemgetter
 import struct
