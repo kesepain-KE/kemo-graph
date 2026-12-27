@@ -7,7 +7,7 @@ import pytest
 from provider.embedding import EmbeddingResult
 from core.maintenance import heavy_binding as binding
 from core.settings import AppConfig
-from core.storage.contracts.repository import Group, Node, Revisions, StorageError
+from core.storage.contracts.repository import Group, Node, RevisionChanged, Revisions, StorageError
 from core.storage.heavy_repository.factory import HeavyFactory
 from core.storage.heavy_repository.maintenance import HeavyMaintenancePort
 
@@ -52,7 +52,8 @@ def heavy_factory(tmp_path, *, nodes=(), groups=(), owners=()):
 
     @contextmanager
     def snapshot(expected=None, deadline=None):
-        assert expected == REV
+        if expected != factory._revisions:
+            raise RevisionChanged(expected, factory._revisions)
         yield factory._read
 
     @contextmanager
@@ -69,6 +70,8 @@ def heavy_factory(tmp_path, *, nodes=(), groups=(), owners=()):
     def bind(**kwargs):
         factory._maintenance._ingest = kwargs["ingest"]
         factory._maintenance._refresh_page = kwargs["refresh_page"]
+        factory._maintenance._organize = kwargs["organize"]
+        factory._maintenance._summarize = kwargs["summarize"]
 
     factory._maintenance.bind = bind
     return factory
@@ -77,14 +80,15 @@ def heavy_factory(tmp_path, *, nodes=(), groups=(), owners=()):
 def test_bind_once_read_only_and_non_heavy(tmp_path):
     port = object.__new__(HeavyMaintenancePort)
     port._read_only = False
-    port._ingest = port._refresh_page = None
-    port.bind(ingest=lambda *_: None, refresh_page=lambda *_: None)
+    port._ingest = port._refresh_page = port._organize = port._summarize = None
+    port.bind(ingest=lambda *_: None, refresh_page=lambda *_: None,
+              organize=lambda *_: None, summarize=lambda *_: None)
     with pytest.raises(StorageError, match="已绑定"):
         port.bind(ingest=lambda *_: None)
 
     readonly = object.__new__(HeavyMaintenancePort)
     readonly._read_only = True
-    readonly._ingest = readonly._refresh_page = None
+    readonly._ingest = readonly._refresh_page = readonly._organize = readonly._summarize = None
     with pytest.raises(StorageError, match="只读"):
         readonly.bind(ingest=lambda *_: None)
     with pytest.raises(StorageError, match="HeavyFactory"):
@@ -106,7 +110,7 @@ def test_refresh_sources_and_entity_dirty_rows(tmp_path, monkeypatch):
     assert any(call[0] == "put_node" and call[1].has_entity_embedding == 1 for call in factory._calls)
 
 
-def test_refresh_community_and_unsupported_kinds(tmp_path, monkeypatch):
+def test_refresh_community_and_graph_fences(tmp_path, monkeypatch):
     group = Group(group_id="g1", summary="群摘要")
     factory = heavy_factory(tmp_path, groups=(group,))
     binding.bind_heavy(factory)
@@ -114,9 +118,48 @@ def test_refresh_community_and_unsupported_kinds(tmp_path, monkeypatch):
     binding_port = factory._maintenance
     binding_port._refresh_page("community_embeddings", ("g1",), REV, Budget())
     assert ("domains", frozenset({"rag"})) in factory._calls
+    before = factory._calls.copy()
     for kind in ("organize", "groups"):
-        with pytest.raises(StorageError, match="尚未迁移"):
-            binding_port._refresh_page(kind, ("x",), REV, Budget())
+        assert binding_port._refresh_page(kind, ("x",), REV, Budget()) is REV
+        with pytest.raises(RevisionChanged):
+            binding_port._refresh_page(kind, ("x",), replace(REV, graph=99), Budget())
+    assert factory._calls == before
+
+
+@pytest.mark.parametrize("name", ["organize", "summarize"])
+def test_task_binding_checks(name):
+    port = object.__new__(HeavyMaintenancePort)
+    port._read_only = True
+    with pytest.raises(StorageError, match="只读"):
+        port.bind(**{name: lambda *_: None})
+    port._read_only = False
+    with pytest.raises(TypeError, match=name):
+        port.bind(**{name: False})
+    port.bind(**{name: lambda *_: None})
+    with pytest.raises(StorageError, match="已绑定"):
+        port.bind(refresh_page=lambda *_: None)
+
+
+def test_bound_callbacks_forward_mode_and_cancel(tmp_path, monkeypatch):
+    from threading import Event
+
+    factory = heavy_factory(tmp_path)
+    cancel = Event()
+    binding.bind_heavy(factory, cancel=cancel)
+    seen = []
+    monkeypatch.setattr(binding, "_organize", lambda *a, **kw: seen.append(kw))
+    monkeypatch.setattr(binding, "_summarize_groups", lambda *a, **kw: seen.append(kw))
+    budget = Budget()
+    budget.use_llm = False
+    port = factory.maintenance
+    port._organize(factory._context, REV, budget)
+    port._summarize(factory._context, REV, budget)
+    assert seen == [dict(use_llm=False, cancel=cancel), dict(refresh_page=port._refresh_page, cancel=cancel)]
+    cancel.set()
+    for task in (port._organize, port._summarize):
+        with pytest.raises(binding.Cancelled):
+            task(factory._context, REV, budget)
+    assert len(seen) == 2
 
 
 def test_ingest_guarded_embedder_and_report(tmp_path, monkeypatch):

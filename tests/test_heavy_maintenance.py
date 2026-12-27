@@ -373,6 +373,40 @@ def test_bootstrap_refresh_and_revision_fence(case):
         c.p.refresh_meta(frozenset({"graph"}))
 
 
+@pytest.mark.parametrize("method,callback", [("organize", "organize"), ("summarize_groups", "summarize")])
+def test_explicit_graph_tasks(case, method, callback):
+    c = case
+    task = getattr(c.p, method)
+    with pytest.raises(StorageError, match="尚未绑定"):
+        task()
+    for flag in ("read_only", "portable"):
+        port = m.HeavyMaintenancePort(c.ctx, None, c.root, **{flag: True})
+        with pytest.raises(StorageError, match="只读"):
+            getattr(port, method)()
+    calls = []
+    end = monotonic() + 30
+
+    def run(ctx, rev, budget):
+        assert ctx is c.ctx and rev == REV and not c.db.busy
+        assert m.get_knowledge_base_lock(c.root)._is_owned()
+        assert budget.deadline <= end
+        budget.check()
+        calls.append(getattr(budget, "use_llm", None))
+        return r.report({"done": 1}) if len(calls) == 1 else {}
+
+    c.p.bind(**{callback: run})
+    with pytest.raises(RevisionChanged):
+        task(expected=replace(REV, graph=99))
+    with pytest.raises(TimeoutError):
+        task(deadline=monotonic() - 1)
+    assert not calls
+    options = dict(use_llm=False) if method == "organize" else {}
+    assert task(expected=REV, deadline=end, **options).counts.values == {"done": 1}
+    with pytest.raises(StorageError, match="Report"):
+        task(deadline=end)
+    assert calls == ([False, True] if method == "organize" else [None, None])
+
+
 def test_period_releases_connection_deduplicates_and_stops(case):
     c = case
     called = []

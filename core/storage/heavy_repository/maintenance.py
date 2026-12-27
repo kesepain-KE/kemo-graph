@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import defaultdict
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from importlib import import_module
 import inspect
 from core.common.batching import batched
@@ -282,11 +282,18 @@ def _repair_links(tx, rev, source, batch, budget):
     return repaired
 
 
+@dataclass(frozen=True)
+class _OrganizeControl(control.Control):
+    """在任务局部传递模式，保持三参数回调，不修改共享 context。"""
+    use_llm: bool = True
+
+
 class HeavyMaintenancePort:
     """root 与 UoW.open 的根相同。跨事务切换的前提是调用方已停写、停派并排空。"""
 
     def __init__(self, context: HeavyContext, client, root: Path, *, read_only=False, portable=False,
-                 cancel=None, files_pending=None, ingest=None, refresh_page=None):
+                 cancel=None, files_pending=None, ingest=None, refresh_page=None,
+                 organize=None, summarize=None):
         self._ctx, self._client = context, client
         self._root = receipts.paths.absolute(str(root))
         if (self._root == self._root.parent or receipts.context_for(context, self._root) != context
@@ -295,25 +302,50 @@ class HeavyMaintenancePort:
         self._ops = self._root.parent / f".{self._root.name}.ops"
         self._read_only = read_only or portable
         self._cancel, self._files_pending = cancel, files_pending
-        self._ingest, self._refresh_page = ingest, refresh_page
-        self._bound = ingest is not None or refresh_page is not None
+        self._ingest = self._refresh_page = self._organize = self._summarize = None
+        self._bound = False
+        if any(value is not None for value in (ingest, refresh_page, organize, summarize)):
+            self.bind(ingest=ingest, refresh_page=refresh_page, organize=organize, summarize=summarize)
 
     def _control(self, deadline=None):
         return control.Control.start(self._ctx.settings, self._cancel, deadline)
 
-    def bind(self, *, ingest=None, refresh_page=None):
+    def bind(self, *, ingest=None, refresh_page=None, organize=None, summarize=None):
         """绑定 Heavy 业务算法；绑定后不可替换，且只读端口永不接受写算法。"""
         if self._read_only:
             raise StorageError("Heavy 只读，禁止绑定维护业务算法")
-        if (getattr(self, "_bound", False) or getattr(self, "_ingest", None) is not None
-                or getattr(self, "_refresh_page", None) is not None):
+        callbacks = dict(ingest=ingest, refresh_page=refresh_page, organize=organize, summarize=summarize)
+        if getattr(self, "_bound", False) or any(getattr(self, "_" + name, None) is not None for name in callbacks):
             raise StorageError("Heavy 维护业务算法已绑定")
-        if ingest is not None and not callable(ingest):
-            raise TypeError("ingest 必须可调用")
-        if refresh_page is not None and not callable(refresh_page):
-            raise TypeError("refresh_page 必须可调用")
+        for name, callback in callbacks.items():
+            if callback is not None and not callable(callback):
+                raise TypeError(f"{name} 必须可调用")
         self._ingest, self._refresh_page = ingest, refresh_page
+        self._organize, self._summarize = organize, summarize
         self._bound = True
+
+    def _graph_task(self, callback, name, expected, budget) -> Report:
+        with self._locked(budget):
+            with connection(self._ctx, deadline=budget.deadline) as db:
+                rev = self._rev(db, expected)
+            if callback is None:
+                raise StorageError(f"尚未绑定 Heavy {name}算法")
+            budget.check()
+            result = callback(self._ctx, rev, budget)
+            budget.check()
+            if not isinstance(result, Report):
+                raise StorageError(f"{name}未返回 Report")
+            return result
+
+    def organize(self, *, use_llm: bool = True, expected: Revisions | None = None,
+                 deadline: float | None = None) -> Report:
+        budget = self._control(deadline)
+        return self._graph_task(self._organize, "图谱整理", expected,
+                                _OrganizeControl(budget.deadline, budget.cancel, use_llm))
+
+    def summarize_groups(self, *, expected: Revisions | None = None,
+                         deadline: float | None = None) -> Report:
+        return self._graph_task(self._summarize, "群摘要", expected, self._control(deadline))
 
     def _idle(self):
         if self._files_pending and self._files_pending():

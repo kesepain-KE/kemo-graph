@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from provider.engine import chat, chat_with_tools
 from core.common.normalization import norm_key
-from core.settings import AppConfig, PROJECT_ROOT
+from core.settings import AppConfig
 from core.settings import load_config
 from core.storage import DatabasePaths
 from core.storage import connect_graph
@@ -19,82 +19,10 @@ from core.observability import DailyTSVLogger
 from core.rag import RAGEngine
 from core.graph.candidates import _find_candidates, _get_entity
 from core.graph.errors import GraphOrganizerError
+from core.graph.organizer_contract import (
+    DEFAULT_ORGANIZER_PROMPT_PATH, ORGANIZER_TOOL_SCHEMAS, build_system_prompt,
+)
 
-DEFAULT_ORGANIZER_PROMPT_PATH = PROJECT_ROOT / "config" / "graph_organizer.md"
-
-ORGANIZER_TOOL_SCHEMAS: list[dict[str, Any]] = [
-    {
-        "type": "function",
-        "name": "get_entity",
-        "description": "读取节点、来源证据以及正反向关系。合并前必须先读取两个节点。",
-        "parameters": {
-            "type": "object",
-            "properties": {"node_id": {"type": "string", "minLength": 1}},
-            "required": ["node_id"],
-            "additionalProperties": False,
-        },
-        "strict": True,
-        "permission": "read",
-        "metadata": {"purpose": "graph_organization"},
-        "extensions": {},
-    },
-    {
-        "type": "function",
-        "name": "merge_entities",
-        "description": "把 merge_node_id 的全部事实、来源和关系合并到 keep_node_id。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "keep_node_id": {"type": "string", "minLength": 1},
-                "merge_node_id": {"type": "string", "minLength": 1},
-                "keyword": {"type": ["string", "null"], "maxLength": 100},
-                "summary": {"type": ["string", "null"], "maxLength": 10000},
-            },
-            "required": ["keep_node_id", "merge_node_id", "keyword", "summary"],
-            "additionalProperties": False,
-        },
-        "strict": True,
-        "permission": "write",
-        "metadata": {"purpose": "graph_organization"},
-        "extensions": {},
-    },
-    {
-        "type": "function",
-        "name": "keep_separate",
-        "description": "确认两个候选节点语义不同，本轮不合并。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "left_node_id": {"type": "string", "minLength": 1},
-                "right_node_id": {"type": "string", "minLength": 1},
-                "reason": {"type": "string", "minLength": 1, "maxLength": 1000},
-            },
-            "required": ["left_node_id", "right_node_id", "reason"],
-            "additionalProperties": False,
-        },
-        "strict": True,
-        "permission": "write",
-        "metadata": {"purpose": "graph_organization"},
-        "extensions": {},
-    },
-    {
-        "type": "function",
-        "name": "finish",
-        "description": "候选已检查完成，结束本轮图谱整理。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "note": {"type": "string", "maxLength": 2000},
-            },
-            "required": ["note"],
-            "additionalProperties": False,
-        },
-        "strict": True,
-        "permission": "write",
-        "metadata": {"purpose": "graph_organization"},
-        "extensions": {},
-    },
-]
 
 class GraphOrganizer:
     """扫描重叠候选，并在一个跨 Graph/RAG 事务中规范化投影。"""
@@ -455,17 +383,7 @@ class GraphOrganizer:
             return max((keep_summary, merge_summary), key=len)
 
     def _build_system_prompt(self) -> str:
-        try:
-            base = self.prompt_path.read_text(encoding="utf-8").strip()
-        except OSError as exc:
-            raise GraphOrganizerError(f"无法读取图谱整理提示词：{self.prompt_path}") from exc
-        if not base:
-            raise GraphOrganizerError("图谱整理提示词为空")
-        return (
-            f"{base}\n\n"
-            "必须对候选的两个节点分别调用 get_entity 后才能 merge_entities 或 "
-            "keep_separate。不要凭名称直接合并；处理结束必须调用 finish。"
-        )
+        return build_system_prompt(self.prompt_path)
 
     def _log(
         self,

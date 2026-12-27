@@ -12,6 +12,8 @@ from core.ingest.pipeline import Ingestor
 from core.ingest.rag_build import _coerce_embedding_result, _validate_embedding_batch
 from core.maintenance.capacity import RebuildError
 from core.maintenance.control import Cancelled
+from core.maintenance.heavy_groups import summarize_groups as _summarize_groups
+from core.maintenance.heavy_organize import organize as _organize
 from core.maintenance.rebuild import _failed_details
 from core.rag.auxiliary_records import _summary_hash
 from core.storage.contracts.repository import Embedding, Space, StorageError
@@ -58,16 +60,14 @@ def _embed(settings, texts: Sequence[str], budget, spaces: dict[str, str] | None
 def _refresh_page(factory, kind, ids, rev, budget):
     ids = tuple(ids)
     budget.check()
-    if not ids:
-        return rev
-    if kind == "sources":
-        # Heavy 没有 graph_meta/rag_meta 派生表，计数即时计算；与 Lite 同语义无写回。
+    if kind in {"sources", "organize", "groups"}:
+        # Heavy 计数即时计算，元数据页只校验版本；真正的整理和群摘要是显式任务。
         with factory.snapshot(expected=rev, deadline=budget.deadline):
             pass
         budget.check()
         return rev
-    if kind in {"organize", "groups"}:
-        raise StorageError("Heavy 图谱整理/群摘要尚未迁移")
+    if not ids:
+        return rev
     if kind not in {"entity_embeddings", "community_embeddings"}:
         raise ValueError(f"未知 Heavy 元数据页：{kind}")
 
@@ -169,7 +169,20 @@ def bind_heavy(factory: HeavyFactory, *, external_dir=None, cancel=None) -> Heav
     def ingest(ctx, spec, budget):
         return _ingest(factory, external, ctx, spec, budget, cancel)
 
-    factory.bind_maintenance(ingest=ingest, refresh_page=refresh_page)
+    def organize(ctx, rev, budget):
+        _check_external_cancel(budget, cancel)
+        result = _organize(factory, ctx, rev, budget, use_llm=budget.use_llm, cancel=cancel)
+        _check_external_cancel(budget, cancel)
+        return result
+
+    def summarize(ctx, rev, budget):
+        _check_external_cancel(budget, cancel)
+        result = _summarize_groups(factory, ctx, rev, budget, refresh_page=refresh_page, cancel=cancel)
+        _check_external_cancel(budget, cancel)
+        return result
+
+    factory.bind_maintenance(ingest=ingest, refresh_page=refresh_page,
+                             organize=organize, summarize=summarize)
     return factory
 
 
